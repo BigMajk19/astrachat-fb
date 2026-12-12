@@ -1,0 +1,9 @@
+astrachat-fb.exe - the Messenger helper of AstraChat
+
+This program is free software under the GNU Affero General Public License v3.0 (astrachat-fb-LICENSE.txt).
+It is built from mautrix-meta (AGPL-3.0), whatsmeow (MPL-2.0) and go.mau.fi/libsignal (GPL-3.0).
+
+Complete source code: https://github.com/BigMajk19/astrachat-fb
+The source of the exact version installed is the tag of the same AstraChat version in that repository.
+
+AstraChat itself is a separate program; it starts this helper and exchanges text messages with it over a pipe.

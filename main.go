@@ -1,0 +1,830 @@
+// astrachat-fb: the Messenger helper of AstraChat.
+//
+// Copyright (C) 2026 Astraloo. Licensed under the GNU Affero General Public License v3.0 (see LICENSE): it is built
+// with mautrix-meta (AGPL-3.0), whatsmeow (MPL-2.0) and go.mau.fi/libsignal (GPL-3.0).
+//
+// AstraChat starts it as a separate process and talks to it over stdin/stdout, one JSON object per line. It connects
+// to Facebook Messenger with the cookies of the facebook.com session the owner signed in to in AstraChat's Messenger
+// panel. AstraChat keeps those cookies in the system's secret store and sends them over stdin; this helper never
+// writes them to disk. Secure (end-to-end encrypted) chats use a linked device whose keys live in an encrypted SQLite
+// file whose key AstraChat also sends over stdin. Nothing is logged, nothing goes to stderr.
+//
+// Requests:  {"id":"1","cmd":"start","dataDir":"...","key":"<64 hex>","cookies":{"c_user":"...","xs":"...",...}}
+//
+//	{"id":"2","cmd":"send","thread":"<thread key>","text":"..."}
+//	{"id":"3","cmd":"markRead","thread":"<thread key>","time":<ms>,"sender":"<jid>","ids":["..."]}
+//	{"id":"4","cmd":"logout"}
+//
+// Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
+// Events:    {"event":"connected"} {"event":"disconnected"} {"event":"problem","reason":"CODE"}
+//
+//	{"event":"cookies","cookies":{...}}                   (Facebook refreshed the session; AstraChat stores it again)
+//	{"event":"chat","thread":"...","name":"...","messages":[...],...}   (a conversation, messages newest first)
+//	{"event":"message","thread":"...","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
+//	{"event":"read","thread":"...","time":<ms>}           (the owner read the conversation on another device)
+//
+// Closing stdin disconnects and ends the helper.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/ncruces/go-sqlite3/driver"
+	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/exhttp"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMsgApplication"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+)
+
+const maxLine = 1 << 20 // one request; a text message is far below this
+
+type request struct {
+	ID      string            `json:"id"`
+	Cmd     string            `json:"cmd"`
+	DataDir string            `json:"dataDir,omitempty"`
+	Key     string            `json:"key,omitempty"`
+	Cookies map[string]string `json:"cookies,omitempty"`
+	Thread  string            `json:"thread,omitempty"`
+	Text    string            `json:"text,omitempty"`
+	Time    int64             `json:"time,omitempty"`
+	Sender  string            `json:"sender,omitempty"`
+	IDs     []string          `json:"ids,omitempty"`
+}
+
+type helper struct {
+	out     *json.Encoder
+	outLock sync.Mutex
+	ctx     context.Context
+
+	client    *messagix.Client
+	self      int64
+	container *sqlstore.Container
+
+	e2eeLock sync.Mutex
+	e2ee     *whatsmeow.Client
+
+	stateLock   sync.Mutex
+	threadTypes map[int64]table.ThreadType
+	names       map[int64]string // contact id -> name
+	lastCookies string
+}
+
+func main() {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := &helper{
+		out:         json.NewEncoder(os.Stdout),
+		ctx:         ctx,
+		threadTypes: map[int64]table.ThreadType{},
+		names:       map[int64]string{},
+	}
+	h.out.SetEscapeHTML(false)
+
+	var running sync.WaitGroup
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 64*1024), maxLine)
+	for in.Scan() {
+		var req request
+		line := bytes.TrimPrefix(in.Bytes(), []byte("\xef\xbb\xbf")) // .NET may put a UTF-8 BOM before the first line
+		if err := json.Unmarshal(line, &req); err != nil || req.ID == "" {
+			continue
+		}
+		if req.Cmd == "start" {
+			h.start(req) // in order: everything else reads h.client, which start sets once
+			continue
+		}
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			h.handle(req)
+		}()
+	}
+
+	// stdin closed: AstraChat is done with us. Let commands in flight answer first, but not for long.
+	done := make(chan struct{})
+	go func() { running.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+	h.shutdown()
+}
+
+func (h *helper) shutdown() {
+	h.e2eeLock.Lock()
+	if h.e2ee != nil {
+		h.e2ee.Disconnect()
+	}
+	h.e2eeLock.Unlock()
+	if h.client != nil {
+		h.client.Disconnect()
+	}
+	if h.container != nil {
+		_ = h.container.Close()
+	}
+}
+
+func (h *helper) write(v any) {
+	h.outLock.Lock()
+	defer h.outLock.Unlock()
+	_ = h.out.Encode(v)
+}
+
+func (h *helper) reply(id string, fields map[string]any) {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["id"] = id
+	fields["ok"] = true
+	h.write(fields)
+}
+
+func (h *helper) fail(id, code string) {
+	h.write(map[string]any{"id": id, "ok": false, "error": code})
+}
+
+func (h *helper) event(name string, fields map[string]any) {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["event"] = name
+	h.write(fields)
+}
+
+func (h *helper) handle(req request) {
+	switch req.Cmd {
+	case "send":
+		h.send(req)
+	case "markRead":
+		h.markRead(req)
+	case "logout":
+		h.logout(req)
+	default:
+		h.fail(req.ID, "UNKNOWN_COMMAND")
+	}
+}
+
+// ---- Session ----
+
+func (h *helper) start(req request) {
+	if h.client != nil {
+		h.fail(req.ID, "ALREADY_STARTED")
+		return
+	}
+	key, err := hex.DecodeString(req.Key)
+	if err != nil || len(key) != 32 || req.DataDir == "" || !filepath.IsAbs(req.DataDir) || len(req.Cookies) == 0 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	if err := os.MkdirAll(req.DataDir, 0o700); err != nil {
+		h.fail(req.ID, "STORE_FAILED")
+		return
+	}
+
+	jar := &cookies.Cookies{Platform: types.Facebook}
+	values := make(map[cookies.MetaCookieName]string, len(req.Cookies))
+	for name, value := range req.Cookies {
+		values[cookies.MetaCookieName(name)] = value
+	}
+	jar.UpdateValues(values)
+	if !jar.IsLoggedIn() {
+		h.fail(req.ID, "BAD_COOKIES")
+		return
+	}
+
+	q := url.Values{}
+	q.Set("vfs", "adiantum")
+	q.Set("hexkey", req.Key)
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	dsn := "file:" + filepath.ToSlash(filepath.Join(req.DataDir, "secure.db")) + "?" + q.Encode()
+	container, err := sqlstore.New(h.ctx, "sqlite3", dsn, waLog.Noop)
+	if err != nil {
+		h.fail(req.ID, "STORE_FAILED")
+		return
+	}
+	h.container = container
+
+	client := messagix.NewClient(jar, zerolog.Nop(), &messagix.Config{ClientSettings: exhttp.SensibleClientSettings})
+	client.SetEventHandler(h.onMetaEvent)
+
+	ctx, cancel := context.WithTimeout(h.ctx, 50*time.Second)
+	defer cancel()
+	user, initial, err := client.LoadMessagesPage(ctx)
+	if err != nil {
+		h.fail(req.ID, loadError(err))
+		return
+	}
+	h.client = client
+	h.self = user.GetFBID()
+	h.rememberCookies(false)
+
+	// The first page already lists the newest conversations; send them before the live connection starts.
+	h.onTable(initial, true)
+
+	if err := client.Connect(h.ctx); err != nil {
+		h.reply(req.ID, map[string]any{"userId": strconv.FormatInt(h.self, 10), "name": user.GetName(), "connected": false})
+		return
+	}
+	h.reply(req.ID, map[string]any{"userId": strconv.FormatInt(h.self, 10), "name": user.GetName(), "connected": true})
+}
+
+// loadError turns the reason a session could not be opened into a code AstraChat explains to the owner.
+func loadError(err error) string {
+	switch {
+	case errors.Is(err, httpclient.ErrTokenInvalidated), errors.Is(err, httpclient.ErrUserIDIsZero):
+		return "BAD_COOKIES"
+	case errors.Is(err, httpclient.ErrCheckpointRequired), errors.Is(err, httpclient.ErrChallengeRequired),
+		errors.Is(err, httpclient.ErrConsentRequired):
+		return "CHECKPOINT"
+	case errors.Is(err, httpclient.ErrAccountSuspended):
+		return "SUSPENDED"
+	case errors.Is(err, httpclient.ErrRateLimited):
+		return "RATE_LIMITED"
+	case errors.Is(err, httpclient.ErrRequestFailed), errors.Is(err, context.DeadlineExceeded):
+		return "NO_NETWORK"
+	default:
+		return "CONNECT_FAILED"
+	}
+}
+
+// rememberCookies tells AstraChat when Facebook has refreshed the session, so the secret store holds the current one.
+func (h *helper) rememberCookies(announce bool) {
+	if h.client == nil {
+		return
+	}
+	all := h.client.GetCookies().GetAll()
+	values := make(map[string]string, len(all))
+	for name, value := range all {
+		if value != "" {
+			values[string(name)] = value
+		}
+	}
+	raw, _ := json.Marshal(values) // map keys are sorted, so equal sessions give equal text
+	h.stateLock.Lock()
+	changed := string(raw) != h.lastCookies
+	h.lastCookies = string(raw)
+	h.stateLock.Unlock()
+	if changed && announce {
+		h.event("cookies", map[string]any{"cookies": values})
+	}
+}
+
+func (h *helper) logout(req request) {
+	h.e2eeLock.Lock()
+	if h.e2ee != nil {
+		h.e2ee.Disconnect()
+		if h.e2ee.Store != nil && h.e2ee.Store.ID != nil {
+			_ = h.e2ee.Store.Delete(h.ctx)
+		}
+		h.e2ee = nil
+	}
+	h.e2eeLock.Unlock()
+	if h.client != nil {
+		h.client.Disconnect()
+	}
+	// The facebook.com session itself ends when AstraChat clears the panel's browser data.
+	h.reply(req.ID, nil)
+}
+
+// ---- Secure (end-to-end encrypted) chats ----
+
+func (h *helper) connectE2EE() {
+	h.e2eeLock.Lock()
+	defer h.e2eeLock.Unlock()
+	if h.e2ee != nil || h.client == nil || h.container == nil || h.self == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 60*time.Second)
+	defer cancel()
+
+	var device *store.Device
+	devices, err := h.container.GetAllDevices(ctx)
+	if err != nil {
+		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+		return
+	}
+	self := strconv.FormatInt(h.self, 10)
+	for _, d := range devices {
+		if d.ID != nil && d.ID.User == self && d.ID.Server == waTypes.MessengerServer {
+			device = d
+			break
+		}
+	}
+	isNew := device == nil
+	if isNew {
+		device = h.container.NewDevice()
+	}
+	h.client.SetDevice(device)
+	if isNew {
+		if err := h.client.RegisterE2EE(ctx, h.self); err != nil {
+			h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+			return
+		}
+		if err := device.Save(ctx); err != nil {
+			h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+			return
+		}
+	}
+	cli, err := h.client.PrepareE2EEClient()
+	if err != nil {
+		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+		return
+	}
+	cli.SynchronousAck = true
+	cli.EnableDecryptedEventBuffer = true
+	cli.AddEventHandler(h.onE2EEEvent)
+	if err := cli.Connect(); err != nil {
+		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+		return
+	}
+	h.e2ee = cli
+}
+
+func (h *helper) secureClient() *whatsmeow.Client {
+	h.e2eeLock.Lock()
+	defer h.e2eeLock.Unlock()
+	return h.e2ee
+}
+
+func (h *helper) onE2EEEvent(evt any) {
+	switch e := evt.(type) {
+	case *events.FBMessage:
+		h.emitSecureMessage(e)
+	case *events.UndecryptableMessage:
+		if e.DecryptFailMode == events.DecryptFailHide {
+			return
+		}
+		h.event("message", map[string]any{
+			"thread":    e.Info.Chat.User,
+			"isGroup":   e.Info.Chat.Server == waTypes.GroupServer,
+			"messageId": e.Info.ID,
+			"sender":    e.Info.Sender.ToNonAD().String(),
+			"fromMe":    e.Info.IsFromMe,
+			"time":      e.Info.Timestamp.UnixMilli(),
+			"text":      "",
+			"kind":      "undecryptable",
+		})
+	case *events.LoggedOut:
+		h.event("problem", map[string]any{"reason": "SECURE_LOGGED_OUT"})
+	case *events.CATRefreshError:
+		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
+	}
+}
+
+func (h *helper) emitSecureMessage(e *events.FBMessage) {
+	consumer, ok := e.Message.(*waConsumerApplication.ConsumerApplication)
+	if !ok {
+		return // receipts, metadata and other application messages are not shown
+	}
+	text, kind := secureContent(consumer.GetPayload().GetContent())
+	if kind == "" {
+		return
+	}
+	chat := e.Info.Chat
+	thread, err := strconv.ParseInt(chat.User, 10, 64)
+	if err != nil {
+		return
+	}
+	threadType := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	if chat.Server == waTypes.GroupServer {
+		threadType = table.ENCRYPTED_OVER_WA_GROUP
+	}
+	h.stateLock.Lock()
+	h.threadTypes[thread] = threadType
+	h.stateLock.Unlock()
+
+	senderName := ""
+	if !e.Info.IsFromMe {
+		if id, err := strconv.ParseInt(e.Info.Sender.User, 10, 64); err == nil {
+			senderName = h.name(id)
+		}
+		if senderName == "" {
+			senderName = e.Info.PushName
+		}
+	}
+	h.event("message", map[string]any{
+		"thread":     chat.User,
+		"chatName":   h.threadName(thread, ""),
+		"isGroup":    chat.Server == waTypes.GroupServer,
+		"secure":     true,
+		"messageId":  e.Info.ID,
+		"sender":     e.Info.Sender.ToNonAD().String(),
+		"senderName": senderName,
+		"fromMe":     e.Info.IsFromMe,
+		"time":       e.Info.Timestamp.UnixMilli(),
+		"text":       text,
+		"kind":       kind,
+	})
+}
+
+// secureContent gives the text and kind of an encrypted message; kind "" for what is not shown (reactions, edits).
+func secureContent(c *waConsumerApplication.ConsumerApplication_Content) (string, string) {
+	switch {
+	case c == nil:
+		return "", ""
+	case c.GetMessageText() != nil:
+		return c.GetMessageText().GetText(), "text"
+	case c.GetExtendedTextMessage() != nil:
+		return c.GetExtendedTextMessage().GetText().GetText(), "text"
+	case c.GetImageMessage() != nil:
+		return c.GetImageMessage().GetCaption().GetText(), "image"
+	case c.GetVideoMessage() != nil:
+		return c.GetVideoMessage().GetCaption().GetText(), "video"
+	case c.GetAudioMessage() != nil:
+		return "", "audio"
+	case c.GetDocumentMessage() != nil:
+		return c.GetDocumentMessage().GetFileName(), "file"
+	case c.GetStickerMessage() != nil:
+		return "", "sticker"
+	case c.GetLocationMessage() != nil, c.GetLiveLocationMessage() != nil:
+		return "", "location"
+	case c.GetContactMessage() != nil, c.GetContactsArrayMessage() != nil:
+		return "", "contact"
+	case c.GetViewOnceMessage() != nil:
+		return "", "image"
+	default:
+		return "", ""
+	}
+}
+
+// ---- Sending ----
+
+func (h *helper) threadKey(id, raw string) (int64, table.ThreadType, bool) {
+	if h.client == nil {
+		h.fail(id, "NOT_LOGGED_IN")
+		return 0, 0, false
+	}
+	key, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || key <= 0 {
+		h.fail(id, "BAD_REQUEST")
+		return 0, 0, false
+	}
+	h.stateLock.Lock()
+	tt := h.threadTypes[key]
+	h.stateLock.Unlock()
+	return key, tt, true
+}
+
+func secureJID(key int64, tt table.ThreadType) waTypes.JID {
+	server := waTypes.MessengerServer
+	if tt == table.ENCRYPTED_OVER_WA_GROUP {
+		server = waTypes.GroupServer
+	}
+	return waTypes.JID{User: strconv.FormatInt(key, 10), Server: server}
+}
+
+func (h *helper) send(req request) {
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" || len(req.Text) > 20000 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+	defer cancel()
+	otid := methods.GenerateEpochID()
+
+	if tt.IsWhatsApp() {
+		cli := h.secureClient()
+		if cli == nil {
+			h.fail(req.ID, "SECURE_NOT_READY")
+			return
+		}
+		text := req.Text
+		msg := &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+							MessageText: &waCommon.MessageText{Text: &text},
+						},
+					},
+				},
+			},
+		}
+		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), msg, &waMsgApplication.MessageApplication_Metadata{},
+			whatsmeow.SendRequestExtra{ID: strconv.FormatInt(otid, 10)})
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		h.reply(req.ID, map[string]any{"messageId": resp.ID, "time": resp.Timestamp.UnixMilli()})
+		return
+	}
+
+	resp, err := h.client.ExecuteTasks(ctx, &socket.SendMessageTask{
+		ThreadId:         key,
+		Otid:             otid,
+		Source:           table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX,
+		SendType:         table.TEXT,
+		SyncGroup:        1,
+		Text:             req.Text,
+	})
+	if err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	messageID := ""
+	otidText := strconv.FormatInt(otid, 10)
+	if resp != nil {
+		for _, r := range resp.LSReplaceOptimsiticMessage {
+			if r.OfflineThreadingId == otidText {
+				messageID = r.MessageId
+				break
+			}
+		}
+	}
+	if messageID == "" {
+		h.fail(req.ID, "SEND_FAILED")
+		return
+	}
+	h.reply(req.ID, map[string]any{"messageId": messageID, "time": time.Now().UnixMilli()})
+}
+
+func sendError(err error) string {
+	switch {
+	case errors.Is(err, whatsmeow.ErrNotLoggedIn):
+		return "NOT_LOGGED_IN"
+	case errors.Is(err, whatsmeow.ErrNotConnected), errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, httpclient.ErrRequestFailed):
+		return "NO_NETWORK"
+	default:
+		return "SEND_FAILED"
+	}
+}
+
+func (h *helper) markRead(req request) {
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	at := req.Time
+	if at <= 0 {
+		at = time.Now().UnixMilli()
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
+	defer cancel()
+
+	if tt.IsWhatsApp() {
+		cli := h.secureClient()
+		if cli == nil {
+			h.fail(req.ID, "SECURE_NOT_READY")
+			return
+		}
+		if len(req.IDs) == 0 || len(req.IDs) > 500 {
+			h.fail(req.ID, "BAD_REQUEST")
+			return
+		}
+		sender := waTypes.EmptyJID
+		if req.Sender != "" {
+			parsed, err := waTypes.ParseJID(req.Sender)
+			if err != nil {
+				h.fail(req.ID, "BAD_REQUEST")
+				return
+			}
+			sender = parsed
+		}
+		ids := make([]waTypes.MessageID, len(req.IDs))
+		copy(ids, req.IDs)
+		if err := cli.MarkRead(ctx, ids, time.UnixMilli(at), secureJID(key, tt), sender); err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		h.reply(req.ID, nil)
+		return
+	}
+
+	if _, err := h.client.ExecuteTasks(ctx, &socket.ThreadMarkReadTask{ThreadId: key, LastReadWatermarkTs: at, SyncGroup: 1}); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
+}
+
+// ---- What Messenger sends ----
+
+func (h *helper) onMetaEvent(_ context.Context, evt any) {
+	switch e := evt.(type) {
+	case *table.LSTable:
+		h.onTable(e, false)
+		h.rememberCookies(true)
+	case *messagix.ConnectedEvent:
+		h.event("connected", nil)
+		h.rememberCookies(true)
+		go h.connectE2EE()
+	case *messagix.ReconnectedEvent:
+		h.event("connected", nil)
+		go h.connectE2EE()
+	case *messagix.TransientDisconnectEvent:
+		h.event("disconnected", nil)
+	case *messagix.PermanentErrorEvent:
+		h.event("problem", map[string]any{"reason": "SESSION_ENDED"})
+	}
+}
+
+// historyMessages is how many messages of a conversation the first page brings to AstraChat at most.
+const historyMessages = 40
+
+func (h *helper) onTable(tbl *table.LSTable, initial bool) {
+	if tbl == nil {
+		return
+	}
+	h.stateLock.Lock()
+	for _, c := range tbl.LSVerifyContactRowExists {
+		if c.ContactId != 0 && c.Name != "" {
+			h.names[c.ContactId] = c.Name
+		}
+	}
+	for _, c := range tbl.LSDeleteThenInsertContact {
+		if c.Id != 0 && c.Name != "" {
+			h.names[c.Id] = c.Name
+		}
+	}
+	for _, t := range tbl.LSDeleteThenInsertThread {
+		h.threadTypes[t.ThreadKey] = t.ThreadType
+	}
+	h.stateLock.Unlock()
+
+	upserts, inserts := tbl.WrapMessages()
+	byThread := map[int64][]*table.WrappedMessage{}
+	for _, u := range upserts {
+		for _, m := range u.Messages {
+			byThread[m.ThreadKey] = append(byThread[m.ThreadKey], m)
+		}
+	}
+
+	for _, t := range tbl.LSDeleteThenInsertThread {
+		if !inboxThread(t) {
+			continue
+		}
+		messages := []map[string]any{}
+		if initial {
+			list := byThread[t.ThreadKey]
+			for _, m := range inserts {
+				if m.ThreadKey == t.ThreadKey {
+					list = append(list, m)
+				}
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i].TimestampMs > list[j].TimestampMs })
+			for _, m := range list {
+				if len(messages) >= historyMessages {
+					break
+				}
+				if f := h.messageFields(m); f != nil {
+					messages = append(messages, f)
+				}
+			}
+		}
+		h.event("chat", map[string]any{
+			"thread":   strconv.FormatInt(t.ThreadKey, 10),
+			"name":     h.threadName(t.ThreadKey, t.ThreadName),
+			"isGroup":  !t.ThreadType.IsOneToOne(),
+			"secure":   t.ThreadType.IsWhatsApp(),
+			"unread":   t.LastActivityTimestampMs > t.LastReadWatermarkTimestampMs,
+			"time":     t.LastActivityTimestampMs,
+			"snippet":  t.Snippet,
+			"messages": messages,
+		})
+	}
+
+	if !initial {
+		live := inserts
+		for _, list := range byThread {
+			live = append(live, list...)
+		}
+		for _, m := range live {
+			f := h.messageFields(m)
+			if f == nil {
+				continue
+			}
+			h.stateLock.Lock()
+			tt := h.threadTypes[m.ThreadKey]
+			h.stateLock.Unlock()
+			f["chatName"] = h.threadName(m.ThreadKey, "")
+			f["isGroup"] = tt != 0 && !tt.IsOneToOne()
+			h.event("message", f)
+		}
+	}
+
+	for _, r := range tbl.LSUpdateReadReceipt {
+		if r.ContactId == h.self && r.ThreadKey != 0 {
+			h.event("read", map[string]any{"thread": strconv.FormatInt(r.ThreadKey, 10), "time": r.ReadWatermarkTimestampMs})
+		}
+	}
+}
+
+// inboxThread keeps the conversations of the owner's inbox: not spam, not community sub-threads.
+func inboxThread(t *table.LSDeleteThenInsertThread) bool {
+	if t.ThreadKey <= 0 || t.ParentThreadKey != 0 {
+		return false
+	}
+	switch t.ThreadType {
+	case table.ONE_TO_ONE, table.GROUP_THREAD, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, table.ENCRYPTED_OVER_WA_GROUP:
+	default:
+		return false
+	}
+	return t.FolderName == "" || t.FolderName == "inbox"
+}
+
+func (h *helper) name(id int64) string {
+	h.stateLock.Lock()
+	defer h.stateLock.Unlock()
+	return h.names[id]
+}
+
+func (h *helper) threadName(key int64, given string) string {
+	if given != "" {
+		return given
+	}
+	return h.name(key) // a one-to-one thread has the key of the other person
+}
+
+// messageFields describes a message for AstraChat; nil for what is not shown (unsent messages, empty rows).
+func (h *helper) messageFields(m *table.WrappedMessage) map[string]any {
+	if m == nil || m.LSInsertMessage == nil || m.IsUnsent || m.MessageId == "" {
+		return nil
+	}
+	kind := "text"
+	text := m.Text
+	switch {
+	case len(m.Stickers) > 0:
+		kind = "sticker"
+	case len(m.BlobAttachments) > 0:
+		kind = attachmentKind(m.BlobAttachments[0].AttachmentType)
+		if text == "" && kind == "file" {
+			text = m.BlobAttachments[0].Filename
+		}
+	case len(m.Attachments) > 0:
+		kind = attachmentKind(m.Attachments[0].AttachmentType)
+	case len(m.XMAAttachments) > 0:
+		kind = "link"
+	}
+	if kind == "text" && strings.TrimSpace(text) == "" {
+		return nil
+	}
+	fromMe := m.SenderId == h.self
+	senderName := ""
+	if !fromMe {
+		senderName = h.name(m.SenderId)
+	}
+	return map[string]any{
+		"thread":     strconv.FormatInt(m.ThreadKey, 10),
+		"messageId":  m.MessageId,
+		"sender":     strconv.FormatInt(m.SenderId, 10),
+		"senderName": senderName,
+		"fromMe":     fromMe,
+		"time":       m.TimestampMs,
+		"text":       text,
+		"kind":       kind,
+	}
+}
+
+func attachmentKind(t table.AttachmentType) string {
+	switch t {
+	case table.AttachmentTypeImage, table.AttachmentTypeAnimatedImage, table.AttachmentTypeEphemeralImage:
+		return "image"
+	case table.AttachmentTypeVideo, table.AttachmentTypeEphemeralVideo:
+		return "video"
+	case table.AttachmentTypeAudio, table.AttachmentTypeSoundBite:
+		return "audio"
+	case table.AttachmentTypeSticker, table.AttachmentTypeSelfieSticker, table.AttachmentTypeThirdPartySticker:
+		return "sticker"
+	case table.AttachmentTypeXMA:
+		return "link"
+	default:
+		return "file"
+	}
+}
