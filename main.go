@@ -9,11 +9,13 @@
 // writes them to disk. Secure (end-to-end encrypted) chats use a linked device whose keys live in an encrypted SQLite
 // file whose key AstraChat also sends over stdin. Nothing is logged, nothing goes to stderr.
 //
-// Requests:  {"id":"1","cmd":"start","dataDir":"...","key":"<64 hex>","cookies":{"c_user":"...","xs":"...",...}}
+// Requests:  {"id":"1","cmd":"start","dataDir":"...","key":"<64 hex>","cookies":{"c_user":"...","xs":"...",...},"dns":[...]}
 //
 //	{"id":"2","cmd":"send","thread":"<thread key>","text":"..."}
 //	{"id":"3","cmd":"markRead","thread":"<thread key>","time":<ms>,"sender":"<jid>","ids":["..."]}
 //	{"id":"4","cmd":"logout"}
+//	{"id":"5","cmd":"avatar","thread":"<thread key>","known":"<photo id or empty>"}
+//	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 picture>"}
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"connected"} {"event":"disconnected"} {"event":"problem","reason":"CODE"}
@@ -30,9 +32,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -40,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -78,6 +86,8 @@ type request struct {
 	Time    int64             `json:"time,omitempty"`
 	Sender  string            `json:"sender,omitempty"`
 	IDs     []string          `json:"ids,omitempty"`
+	DNS     []string          `json:"dns,omitempty"`
+	Known   string            `json:"known,omitempty"`
 }
 
 type helper struct {
@@ -95,7 +105,10 @@ type helper struct {
 	stateLock   sync.Mutex
 	threadTypes map[int64]table.ThreadType
 	names       map[int64]string // contact id -> name
-	lastCookies string
+	pictures    map[int64]string // contact id -> profile photo URL (short-lived, signed by Facebook's CDN)
+	// thread key -> the conversation's own photo URL (groups; a one-to-one thread uses the person's photo)
+	threadPictures map[int64]string
+	lastCookies    string
 }
 
 func main() {
@@ -104,8 +117,10 @@ func main() {
 	h := &helper{
 		out:         json.NewEncoder(os.Stdout),
 		ctx:         ctx,
-		threadTypes: map[int64]table.ThreadType{},
-		names:       map[int64]string{},
+		threadTypes:    map[int64]table.ThreadType{},
+		names:          map[int64]string{},
+		pictures:       map[int64]string{},
+		threadPictures: map[int64]string{},
 	}
 	h.out.SetEscapeHTML(false)
 
@@ -188,6 +203,8 @@ func (h *helper) handle(req request) {
 		h.markRead(req)
 	case "logout":
 		h.logout(req)
+	case "avatar":
+		h.avatar(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -209,6 +226,7 @@ func (h *helper) start(req request) {
 		h.fail(req.ID, "STORE_FAILED")
 		return
 	}
+	useDNS(req.DNS)
 
 	jar := &cookies.Cookies{Platform: types.Facebook}
 	values := make(map[cookies.MetaCookieName]string, len(req.Cookies))
@@ -495,6 +513,84 @@ func (h *helper) threadKey(id, raw string) (int64, table.ThreadType, bool) {
 	return key, tt, true
 }
 
+// ---- Profile photos ----
+
+// maxAvatar: Facebook's small profile pictures are a few kilobytes; anything far larger is not what we asked for.
+const maxAvatar = 256 * 1024
+
+var errBadAvatar = errors.New("bad avatar")
+
+// avatarClient fetches only from Facebook's picture servers over HTTPS, redirects included. No cookies: the URLs are
+// signed by Facebook and open on their own.
+var avatarClient = &http.Client{
+	Timeout: 20 * time.Second,
+	CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || !isPictureURL(r.URL) {
+			return errBadAvatar
+		}
+		return nil
+	},
+}
+
+func isPictureURL(u *url.URL) bool {
+	host := strings.ToLower(u.Hostname())
+	return u.Scheme == "https" && (strings.HasSuffix(host, ".fbcdn.net") || strings.HasSuffix(host, ".fbsbx.com"))
+}
+
+// avatar answers with the conversation's photo: a group's own picture, else the other person's. Its id is a digest of
+// the address without the signature, which stays the same while the picture does.
+func (h *helper) avatar(req request) {
+	key, _, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	h.stateLock.Lock()
+	raw := h.threadPictures[key]
+	if raw == "" {
+		raw = h.pictures[key] // a one-to-one thread has the key of the other person
+	}
+	h.stateLock.Unlock()
+	u, err := url.Parse(raw)
+	if raw == "" || err != nil || !isPictureURL(u) {
+		h.reply(req.ID, map[string]any{"state": "none"})
+		return
+	}
+	digest := sha256.Sum256([]byte(strings.ToLower(u.Hostname()) + u.EscapedPath()))
+	id := hex.EncodeToString(digest[:16])
+	if req.Known == id {
+		h.reply(req.ID, map[string]any{"state": "unchanged"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
+	data, err := downloadAvatar(ctx, u)
+	if err != nil {
+		h.fail(req.ID, "NO_NETWORK")
+		return
+	}
+	h.reply(req.ID, map[string]any{"state": "photo", "id": id, "data": base64.StdEncoding.EncodeToString(data)})
+}
+
+func downloadAvatar(ctx context.Context, u *url.URL) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := avatarClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errBadAvatar
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAvatar+1))
+	if err != nil || len(data) == 0 || len(data) > maxAvatar {
+		return nil, errBadAvatar
+	}
+	return data, nil
+}
+
 func secureJID(key int64, tt table.ThreadType) waTypes.JID {
 	server := waTypes.MessengerServer
 	if tt == table.ENCRYPTED_OVER_WA_GROUP {
@@ -667,14 +763,28 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 		if c.ContactId != 0 && c.Name != "" {
 			h.names[c.ContactId] = c.Name
 		}
+		if c.ContactId != 0 && c.ProfilePictureUrl != "" {
+			h.pictures[c.ContactId] = c.ProfilePictureUrl
+		}
 	}
 	for _, c := range tbl.LSDeleteThenInsertContact {
 		if c.Id != 0 && c.Name != "" {
 			h.names[c.Id] = c.Name
 		}
+		if c.Id != 0 && c.ProfilePictureUrl != "" {
+			h.pictures[c.Id] = c.ProfilePictureUrl
+		}
 	}
 	for _, t := range tbl.LSDeleteThenInsertThread {
 		h.threadTypes[t.ThreadKey] = t.ThreadType
+		if t.ThreadPictureUrl != "" {
+			h.threadPictures[t.ThreadKey] = t.ThreadPictureUrl
+		}
+	}
+	for _, t := range tbl.LSSetThreadImageURL {
+		if t.ThreadKey != 0 && t.ImageURL != "" {
+			h.threadPictures[t.ThreadKey] = t.ImageURL
+		}
 	}
 	h.stateLock.Unlock()
 
@@ -826,5 +936,39 @@ func attachmentKind(t table.AttachmentType) string {
 		return "link"
 	default:
 		return "file"
+	}
+}
+
+// ---- Android ----
+
+// useDNS points name lookups at the servers AstraChat read from the phone's network. Android has no
+// /etc/resolv.conf, so without this Go asks 127.0.0.1:53, where nothing answers. Only IP addresses are taken;
+// on Windows the list is empty and the system resolver stays.
+func useDNS(servers []string) {
+	var addrs []string
+	for _, s := range servers {
+		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && !ip.IsUnspecified() && len(addrs) < 4 {
+			addrs = append(addrs, net.JoinHostPort(ip.String(), "53"))
+		}
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	var next uint32
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			var last error
+			for range addrs {
+				addr := addrs[atomic.AddUint32(&next, 1)%uint32(len(addrs))]
+				conn, err := d.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				last = err
+			}
+			return nil, last
+		},
 	}
 }
