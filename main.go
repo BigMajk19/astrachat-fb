@@ -125,19 +125,23 @@ type helper struct {
 	pictures    map[int64]string // contact id -> profile photo URL (short-lived, signed by Facebook's CDN)
 	// thread key -> the conversation's own photo URL (groups; a one-to-one thread uses the person's photo)
 	threadPictures map[int64]string
-	lastCookies    string
+	// Facebook thread key -> the key of the same conversation in secure (end-to-end encrypted) Messenger, for chats
+	// Facebook moved to encryption ("hybrid" threads); as the Meta bridge's MapWhatsAppThreadKey.
+	secureKeys  map[int64]int64
+	lastCookies string
 }
 
 func main() {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	h := &helper{
-		out:         json.NewEncoder(os.Stdout),
-		ctx:         ctx,
+		out:            json.NewEncoder(os.Stdout),
+		ctx:            ctx,
 		threadTypes:    map[int64]table.ThreadType{},
 		names:          map[int64]string{},
 		pictures:       map[int64]string{},
 		threadPictures: map[int64]string{},
+		secureKeys:     map[int64]int64{},
 	}
 	h.out.SetEscapeHTML(false)
 
@@ -1060,15 +1064,35 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 			h.pictures[c.Id] = c.ProfilePictureUrl
 		}
 	}
+	for _, m := range tbl.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
+		if m.ThreadKey > 0 && m.ThreadJID > 0 {
+			h.secureKeys[m.ThreadKey] = m.ThreadJID
+		}
+	}
+	for _, m := range tbl.LSVerifyHybridThreadExists {
+		if m.ThreadKey > 0 && m.ThreadJID > 0 {
+			h.secureKeys[m.ThreadKey] = m.ThreadJID
+		}
+	}
+	for _, c := range tbl.LSCreateOpenToE2EEThreadLink {
+		if c.OpenThreadID > 0 && c.ArmadilloThreadID > 0 {
+			h.secureKeys[c.OpenThreadID] = c.ArmadilloThreadID // the old chat goes on, encrypted, under this key
+		}
+	}
 	for _, t := range tbl.LSDeleteThenInsertThread {
-		h.threadTypes[t.ThreadKey] = t.ThreadType
+		key, tt := h.effectiveThread(t)
+		h.threadTypes[key] = tt
 		if t.ThreadPictureUrl != "" {
-			h.threadPictures[t.ThreadKey] = t.ThreadPictureUrl
+			h.threadPictures[key] = t.ThreadPictureUrl
 		}
 	}
 	for _, t := range tbl.LSSetThreadImageURL {
 		if t.ThreadKey != 0 && t.ImageURL != "" {
-			h.threadPictures[t.ThreadKey] = t.ImageURL
+			key := t.ThreadKey
+			if secure, ok := h.secureKeys[key]; ok {
+				key = secure
+			}
+			h.threadPictures[key] = t.ImageURL
 		}
 	}
 	h.stateLock.Unlock()
@@ -1085,6 +1109,9 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 		if !inboxThread(t) {
 			continue
 		}
+		h.stateLock.Lock()
+		key, tt := h.effectiveThread(t)
+		h.stateLock.Unlock()
 		messages := []map[string]any{}
 		if initial {
 			list := byThread[t.ThreadKey]
@@ -1103,11 +1130,17 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 				}
 			}
 		}
+		if key != t.ThreadKey {
+			// The older, unencrypted messages stay under Facebook's key; the conversation is the secure one now.
+			for _, m := range messages {
+				m["thread"] = strconv.FormatInt(key, 10)
+			}
+		}
 		h.event("chat", map[string]any{
-			"thread":   strconv.FormatInt(t.ThreadKey, 10),
-			"name":     h.threadName(t.ThreadKey, t.ThreadName),
-			"isGroup":  !t.ThreadType.IsOneToOne(),
-			"secure":   t.ThreadType.IsWhatsApp(),
+			"thread":   strconv.FormatInt(key, 10),
+			"name":     h.threadName(key, h.threadName(t.ThreadKey, t.ThreadName)),
+			"isGroup":  !tt.IsOneToOne(),
+			"secure":   tt.IsWhatsApp(),
 			"unread":   t.LastActivityTimestampMs > t.LastReadWatermarkTimestampMs,
 			"time":     t.LastActivityTimestampMs,
 			"snippet":  t.Snippet,
@@ -1126,9 +1159,14 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 				continue
 			}
 			h.stateLock.Lock()
-			tt := h.threadTypes[m.ThreadKey]
+			key := m.ThreadKey
+			if secure, ok := h.secureKeys[key]; ok {
+				key = secure
+				f["thread"] = strconv.FormatInt(key, 10)
+			}
+			tt := h.threadTypes[key]
 			h.stateLock.Unlock()
-			f["chatName"] = h.threadName(m.ThreadKey, "")
+			f["chatName"] = h.threadName(key, "")
 			f["isGroup"] = tt != 0 && !tt.IsOneToOne()
 			h.event("message", f)
 		}
@@ -1136,7 +1174,13 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 
 	for _, r := range tbl.LSUpdateReadReceipt {
 		if r.ContactId == h.self && r.ThreadKey != 0 {
-			h.event("read", map[string]any{"thread": strconv.FormatInt(r.ThreadKey, 10), "time": r.ReadWatermarkTimestampMs})
+			key := r.ThreadKey
+			h.stateLock.Lock()
+			if secure, ok := h.secureKeys[key]; ok {
+				key = secure
+			}
+			h.stateLock.Unlock()
+			h.event("read", map[string]any{"thread": strconv.FormatInt(key, 10), "time": r.ReadWatermarkTimestampMs})
 		}
 	}
 }
@@ -1151,7 +1195,32 @@ func inboxThread(t *table.LSDeleteThenInsertThread) bool {
 	default:
 		return false
 	}
-	return t.FolderName == "" || t.FolderName == "inbox"
+	// "e2ee_cutover": an ordinary chat Facebook has moved to end-to-end encryption (since 2024 the default for
+	// private chats, so most of the newest ones). It is in the inbox like any other. Message requests, spam,
+	// archived and the like stay out, in both forms.
+	return t.FolderName == "" || t.FolderName == "inbox" || t.FolderName == folderCutover
+}
+
+const folderCutover = "e2ee_cutover"
+
+// effectiveThread gives the key and type under which a conversation is shown and written to: the secure one for a
+// chat Facebook has moved to encryption, as the Meta bridge does. The caller holds stateLock.
+func (h *helper) effectiveThread(t *table.LSDeleteThenInsertThread) (int64, table.ThreadType) {
+	key, tt := t.ThreadKey, t.ThreadType
+	if secure, ok := h.secureKeys[key]; ok {
+		key = secure
+		if !tt.IsWhatsApp() {
+			if tt.IsOneToOne() {
+				tt = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+			} else {
+				tt = table.ENCRYPTED_OVER_WA_GROUP
+			}
+		}
+	}
+	if strings.HasPrefix(t.FolderName, folderCutover) && tt == table.ONE_TO_ONE {
+		tt = table.ENCRYPTED_OVER_WA_ONE_TO_ONE // a one-to-one chat keeps its key: the other person's
+	}
+	return key, tt
 }
 
 func (h *helper) name(id int64) string {
