@@ -295,6 +295,52 @@ func (h *helper) start(req request) {
 		return
 	}
 	h.reply(req.ID, map[string]any{"userId": strconv.FormatInt(h.self, 10), "name": user.GetName(), "connected": true})
+	go h.fetchOlderThreads(client)
+}
+
+// threadPages is how many further pages of the conversation list the helper asks for, per kind of chat.
+const threadPages = 30
+
+// fetchOlderThreads brings the conversations beyond the first page, as the Meta bridge does: ordinary chats (sync
+// group 1) and end-to-end encrypted ones (sync group 95). Messenger lists only the newest ones at first.
+func (h *helper) fetchOlderThreads(client *messagix.Client) {
+	for _, group := range []int64{1, 95} {
+		wait, cancel := context.WithTimeout(h.ctx, 60*time.Second)
+		err := client.WaitForInitialThreadRange(wait, group)
+		cancel()
+		if err != nil {
+			if h.ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		var lastKey int64
+		for page := 0; page < threadPages; page++ {
+			store := client.GetSyncGroupKeyStore(group)
+			if store == nil || !store.HasMoreBefore || (page > 0 && store.MinThreadKey == lastKey) {
+				break
+			}
+			lastKey = store.MinThreadKey
+			gen := client.ThreadRangeGeneration(group)
+			ctx, cancel := context.WithTimeout(h.ctx, 50*time.Second)
+			_, tbl, err := client.FetchMoreThreads(ctx, group)
+			if err == nil && tbl != nil {
+				h.onTable(tbl, true)
+				if group == 95 { // the encrypted list's range comes over the socket, after the answer
+					err = client.WaitForThreadRange(ctx, group, gen)
+				}
+			}
+			cancel()
+			if err != nil || tbl == nil {
+				break
+			}
+			select {
+			case <-time.After(time.Second):
+			case <-h.ctx.Done():
+				return
+			}
+		}
+	}
 }
 
 // loadError turns the reason a session could not be opened into a code AstraChat explains to the owner.
