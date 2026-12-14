@@ -565,35 +565,81 @@ func isPictureURL(u *url.URL) bool {
 // avatar answers with the conversation's photo: a group's own picture, else the other person's. Its id is a digest of
 // the address without the signature, which stays the same while the picture does.
 func (h *helper) avatar(req request) {
-	key, _, ok := h.threadKey(req.ID, req.Thread)
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
 	if !ok {
 		return
 	}
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
+	oneToOne := tt == 0 || tt.IsOneToOne()
 	h.stateLock.Lock()
 	raw := h.threadPictures[key]
 	if raw == "" {
 		raw = h.pictures[key] // a one-to-one thread has the key of the other person
 	}
 	h.stateLock.Unlock()
+	asked := false
+	if raw == "" && oneToOne {
+		// Facebook sends the people of the first page only: ask for this one person, as the Meta bridge does.
+		raw, asked = h.contactPicture(ctx, key), true
+	}
 	u, err := url.Parse(raw)
 	if raw == "" || err != nil || !isPictureURL(u) {
 		h.reply(req.ID, map[string]any{"state": "none"})
 		return
 	}
-	digest := sha256.Sum256([]byte(strings.ToLower(u.Hostname()) + u.EscapedPath()))
-	id := hex.EncodeToString(digest[:16])
+	id := pictureID(u)
 	if req.Known == id {
 		h.reply(req.ID, map[string]any{"state": "unchanged"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-	defer cancel()
 	data, err := downloadAvatar(ctx, u)
+	if errors.Is(err, errBadAvatar) && oneToOne && !asked {
+		// The signed address ran out: a fresh one from Facebook.
+		if fresh := h.contactPicture(ctx, key); fresh != "" && fresh != raw {
+			if fu, ferr := url.Parse(fresh); ferr == nil && isPictureURL(fu) {
+				u, id = fu, pictureID(fu)
+				data, err = downloadAvatar(ctx, u)
+			}
+		}
+	}
 	if err != nil {
 		h.fail(req.ID, "NO_NETWORK")
 		return
 	}
 	h.reply(req.ID, map[string]any{"state": "photo", "id": id, "data": base64.StdEncoding.EncodeToString(data)})
+}
+
+// pictureID is a digest of the address without the signature, which stays the same while the picture does.
+func pictureID(u *url.URL) string {
+	digest := sha256.Sum256([]byte(strings.ToLower(u.Hostname()) + u.EscapedPath()))
+	return hex.EncodeToString(digest[:16])
+}
+
+// contactPicture asks Facebook for one person's details and keeps their name and picture address; "" when it has none.
+func (h *helper) contactPicture(ctx context.Context, contact int64) string {
+	resp, err := h.client.ExecuteTasks(ctx, &socket.GetContactsFullTask{ContactID: contact})
+	if err != nil || resp == nil {
+		return ""
+	}
+	found := ""
+	h.stateLock.Lock()
+	defer h.stateLock.Unlock()
+	for _, c := range resp.LSDeleteThenInsertContact {
+		if c.Id == 0 {
+			continue
+		}
+		if c.Name != "" {
+			h.names[c.Id] = c.Name
+		}
+		if c.ProfilePictureUrl != "" {
+			h.pictures[c.Id] = c.ProfilePictureUrl
+			if c.Id == contact {
+				found = c.ProfilePictureUrl
+			}
+		}
+	}
+	return found
 }
 
 func downloadAvatar(ctx context.Context, u *url.URL) ([]byte, error) {
