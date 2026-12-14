@@ -16,6 +16,10 @@
 //	{"id":"4","cmd":"logout"}
 //	{"id":"5","cmd":"avatar","thread":"<thread key>","known":"<photo id or empty>"}
 //	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 picture>"}
+//	{"id":"6","cmd":"download","ref":"<media ref of a message>"}   -> {"data":"<base64 file>"}
+//
+// A message with a photo, film, voice message or file carries "media":{"name":"...","mime":"...","size":<bytes>,"ref":"..."};
+// the ref (base64url) is given back to "download" when the owner opens it.
 //
 // Answers:   {"id":"1","ok":true,...} or {"id":"1","ok":false,"error":"CODE"}
 // Events:    {"event":"connected"} {"event":"disconnected"} {"event":"problem","reason":"CODE"}
@@ -57,6 +61,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -71,6 +76,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxLine = 1 << 20 // one request; a text message is far below this
@@ -88,6 +94,7 @@ type request struct {
 	IDs     []string          `json:"ids,omitempty"`
 	DNS     []string          `json:"dns,omitempty"`
 	Known   string            `json:"known,omitempty"`
+	Ref     string            `json:"ref,omitempty"`
 }
 
 type helper struct {
@@ -205,6 +212,8 @@ func (h *helper) handle(req request) {
 		h.logout(req)
 	case "avatar":
 		h.avatar(req)
+	case "download":
+		h.download(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -450,7 +459,7 @@ func (h *helper) emitSecureMessage(e *events.FBMessage) {
 			senderName = e.Info.PushName
 		}
 	}
-	h.event("message", map[string]any{
+	fields := map[string]any{
 		"thread":     chat.User,
 		"chatName":   h.threadName(thread, ""),
 		"isGroup":    chat.Server == waTypes.GroupServer,
@@ -462,7 +471,11 @@ func (h *helper) emitSecureMessage(e *events.FBMessage) {
 		"time":       e.Info.Timestamp.UnixMilli(),
 		"text":       text,
 		"kind":       kind,
-	})
+	}
+	if media := secureMedia(consumer.GetPayload().GetContent()); media != nil {
+		fields["media"] = media
+	}
+	h.event("message", fields)
 }
 
 // secureContent gives the text and kind of an encrypted message; kind "" for what is not shown (reactions, edits).
@@ -481,7 +494,7 @@ func secureContent(c *waConsumerApplication.ConsumerApplication_Content) (string
 	case c.GetAudioMessage() != nil:
 		return "", "audio"
 	case c.GetDocumentMessage() != nil:
-		return c.GetDocumentMessage().GetFileName(), "file"
+		return "", "file" // the file name is the attachment's
 	case c.GetStickerMessage() != nil:
 		return "", "sticker"
 	case c.GetLocationMessage() != nil, c.GetLiveLocationMessage() != nil:
@@ -910,7 +923,7 @@ func (h *helper) messageFields(m *table.WrappedMessage) map[string]any {
 	if !fromMe {
 		senderName = h.name(m.SenderId)
 	}
-	return map[string]any{
+	fields := map[string]any{
 		"thread":     strconv.FormatInt(m.ThreadKey, 10),
 		"messageId":  m.MessageId,
 		"sender":     strconv.FormatInt(m.SenderId, 10),
@@ -919,6 +932,291 @@ func (h *helper) messageFields(m *table.WrappedMessage) map[string]any {
 		"time":       m.TimestampMs,
 		"text":       text,
 		"kind":       kind,
+	}
+	if media := plainMedia(m, kind); media != nil {
+		fields["media"] = media
+		if kind == "file" && text == media["name"] {
+			fields["text"] = "" // the name is the attachment's
+		}
+	}
+	return fields
+}
+
+// ---- Photos and files ----
+
+// maxMedia is the largest file the helper fetches, as AstraChat keeps no larger ones.
+const maxMedia = 25 << 20
+
+// maxRef keeps refs within what AstraChat stores with an attachment; Facebook's signed addresses are well below.
+const maxRef = 3000
+
+// A ref is base64url of: 'u' and a signed address on Facebook's servers (ordinary chats), or for secure chats a
+// letter for the media type and the WhatsApp-style transport (keys, hashes, path) the file is fetched with.
+const (
+	refURL      = 'u'
+	refImage    = 'i'
+	refVideo    = 'v'
+	refAudio    = 'a'
+	refDocument = 'd'
+)
+
+func media(name, mime string, size int64, payload []byte) map[string]any {
+	ref := base64.RawURLEncoding.EncodeToString(payload)
+	if len(ref) > maxRef {
+		return nil
+	}
+	if size < 0 {
+		size = 0
+	}
+	return map[string]any{"name": name, "mime": mime, "size": size, "ref": ref}
+}
+
+// plainMedia describes the first photo, film, voice message, file or sticker of an ordinary message.
+func plainMedia(m *table.WrappedMessage, kind string) map[string]any {
+	var name, mime, playable, playableMime, preview, previewMime string
+	var size int64
+	switch {
+	case len(m.BlobAttachments) > 0:
+		a := m.BlobAttachments[0]
+		name, mime, size = a.Filename, a.AttachmentMimeType, a.Filesize
+		playable, playableMime, preview, previewMime = a.PlayableUrl, a.PlayableUrlMimeType, a.PreviewUrl, a.PreviewUrlMimeType
+	case len(m.Attachments) > 0:
+		a := m.Attachments[0]
+		name, mime, size = a.Filename, a.AttachmentMimeType, a.Filesize
+		playable, playableMime, preview, previewMime = a.PlayableUrl, a.PlayableUrlMimeType, a.PreviewUrl, a.PreviewUrlMimeType
+	case len(m.Stickers) > 0:
+		a := m.Stickers[0]
+		playable, playableMime, preview, previewMime = a.PlayableUrl, a.PlayableUrlMimeType, a.PreviewUrl, a.PreviewUrlMimeType
+	default:
+		return nil
+	}
+	address, addressMime := playable, playableMime
+	if address == "" {
+		address, addressMime = preview, previewMime
+	}
+	u, err := url.Parse(address)
+	if address == "" || err != nil || !isPictureURL(u) {
+		return nil
+	}
+	if mime == "" {
+		mime = addressMime
+	}
+	if name == "" {
+		name = defaultName(kind, mime)
+	}
+	return media(name, mime, size, append([]byte{refURL}, address...))
+}
+
+// secureMedia describes the photo, film, voice message, file or sticker of a secure message.
+func secureMedia(c *waConsumerApplication.ConsumerApplication_Content) map[string]any {
+	var transport *waMediaTransport.WAMediaTransport
+	var letter byte
+	var name, kind string
+	switch {
+	case c.GetImageMessage() != nil:
+		t, err := c.GetImageMessage().Decode()
+		if err != nil {
+			return nil
+		}
+		transport, letter, kind = t.GetIntegral().GetTransport(), refImage, "image"
+	case c.GetVideoMessage() != nil:
+		t, err := c.GetVideoMessage().Decode()
+		if err != nil {
+			return nil
+		}
+		transport, letter, kind = t.GetIntegral().GetTransport(), refVideo, "video"
+	case c.GetAudioMessage() != nil:
+		t, err := c.GetAudioMessage().Decode()
+		if err != nil {
+			return nil
+		}
+		transport, letter, kind = t.GetIntegral().GetTransport(), refAudio, "audio"
+	case c.GetDocumentMessage() != nil:
+		t, err := c.GetDocumentMessage().Decode()
+		if err != nil {
+			return nil
+		}
+		transport, letter, kind = t.GetIntegral().GetTransport(), refDocument, "file"
+		name = c.GetDocumentMessage().GetFileName()
+	case c.GetStickerMessage() != nil:
+		t, err := c.GetStickerMessage().Decode()
+		if err != nil {
+			return nil
+		}
+		transport, letter, kind = t.GetIntegral().GetTransport(), refImage, "sticker"
+	default:
+		return nil
+	}
+	integral := transport.GetIntegral()
+	if integral.GetDirectPath() == "" || len(integral.GetMediaKey()) == 0 {
+		return nil
+	}
+	payload, err := proto.MarshalOptions{Deterministic: true}.Marshal(&waMediaTransport.WAMediaTransport_Integral{
+		FileSHA256:        integral.GetFileSHA256(),
+		MediaKey:          integral.GetMediaKey(),
+		FileEncSHA256:     integral.GetFileEncSHA256(),
+		DirectPath:        integral.DirectPath,
+		MediaKeyTimestamp: integral.MediaKeyTimestamp,
+	})
+	if err != nil {
+		return nil
+	}
+	mime := transport.GetAncillary().GetMimetype()
+	if name == "" {
+		name = defaultName(kind, mime)
+	}
+	size := int64(transport.GetAncillary().GetFileLength())
+	return media(name, mime, size, append([]byte{letter}, payload...))
+}
+
+func defaultName(kind, mime string) string {
+	base := map[string]string{"image": "zdjecie", "video": "film", "audio": "nagranie", "sticker": "naklejka"}[kind]
+	if base == "" {
+		base = "plik"
+	}
+	return base + extFor(mime)
+}
+
+func extFor(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0])) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "video/mp4":
+		return ".mp4"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/mp4", "audio/aac":
+		return ".m4a"
+	case "audio/ogg":
+		return ".ogg"
+	case "application/pdf":
+		return ".pdf"
+	default:
+		return ""
+	}
+}
+
+var errBadMedia = errors.New("bad media")
+
+// mediaClient fetches only from Facebook's servers over HTTPS, redirects included. No cookies: the addresses are
+// signed by Facebook and open on their own.
+var mediaClient = &http.Client{
+	Timeout: 4 * time.Minute,
+	CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || !isPictureURL(r.URL) {
+			return errBadMedia
+		}
+		return nil
+	},
+}
+
+func (h *helper) download(req request) {
+	if h.client == nil {
+		h.fail(req.ID, "NOT_LOGGED_IN")
+		return
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(req.Ref)
+	if err != nil || len(req.Ref) > maxRef || len(payload) < 2 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	defer cancel()
+
+	var data []byte
+	switch payload[0] {
+	case refURL:
+		u, err := url.Parse(string(payload[1:]))
+		if err != nil || !isPictureURL(u) {
+			h.fail(req.ID, "BAD_REQUEST")
+			return
+		}
+		data, err = downloadMedia(ctx, u)
+		if err != nil {
+			h.fail(req.ID, mediaError(err))
+			return
+		}
+	case refImage, refVideo, refAudio, refDocument:
+		var integral waMediaTransport.WAMediaTransport_Integral
+		if proto.Unmarshal(payload[1:], &integral) != nil || integral.GetDirectPath() == "" {
+			h.fail(req.ID, "BAD_REQUEST")
+			return
+		}
+		cli := h.secureClient()
+		if cli == nil {
+			h.fail(req.ID, "SECURE_NOT_READY")
+			return
+		}
+		mediaType := map[byte]whatsmeow.MediaType{
+			refImage: whatsmeow.MediaImage, refVideo: whatsmeow.MediaVideo,
+			refAudio: whatsmeow.MediaAudio, refDocument: whatsmeow.MediaDocument,
+		}[payload[0]]
+		data, err = cli.DownloadFB(ctx, &integral, mediaType)
+		if err != nil {
+			h.fail(req.ID, mediaError(err))
+			return
+		}
+		if len(data) > maxMedia {
+			h.fail(req.ID, "TOO_LARGE")
+			return
+		}
+	default:
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	h.reply(req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data)})
+}
+
+var errMediaGone = errors.New("media gone")
+var errTooLarge = errors.New("too large")
+
+func downloadMedia(ctx context.Context, u *url.URL) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := mediaClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusGone:
+		return nil, errMediaGone // the signed address expired, or the file is gone
+	case resp.StatusCode != http.StatusOK:
+		return nil, errBadMedia
+	case resp.ContentLength > maxMedia:
+		return nil, errTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMedia+1))
+	switch {
+	case err != nil:
+		return nil, err
+	case len(data) > maxMedia:
+		return nil, errTooLarge
+	case len(data) == 0:
+		return nil, errBadMedia
+	}
+	return data, nil
+}
+
+func mediaError(err error) string {
+	switch {
+	case errors.Is(err, errTooLarge):
+		return "TOO_LARGE"
+	case errors.Is(err, errMediaGone), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404),
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403):
+		return "GONE"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "NO_NETWORK"
+	default:
+		return "DOWNLOAD_FAILED"
 	}
 }
 
