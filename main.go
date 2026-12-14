@@ -17,6 +17,8 @@
 //	{"id":"5","cmd":"avatar","thread":"<thread key>","known":"<photo id or empty>"}
 //	  -> {"state":"unchanged"} | {"state":"none"} | {"state":"photo","id":"...","data":"<base64 picture>"}
 //	{"id":"6","cmd":"download","ref":"<media ref of a message>"}   -> {"data":"<base64 file>"}
+//	{"id":"7","cmd":"sendMedia","thread":"<thread key>","name":"kot.jpg","mime":"image/jpeg","data":"<base64>"}
+//	  -> {"messageId":"..."}  (one photo or file, no caption: a text goes before it with "send")
 //
 // A message with a photo, film, voice message or file carries "media":{"name":"...","mime":"...","size":<bytes>,"ref":"..."};
 // the ref (base64url) is given back to "download" when the owner opens it.
@@ -41,6 +43,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net"
 	"net/http"
@@ -79,7 +85,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const maxLine = 1 << 20 // one request; a text message is far below this
+// maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
+const maxLine = maxMedia/3*4 + 1<<20
 
 type request struct {
 	ID      string            `json:"id"`
@@ -95,6 +102,9 @@ type request struct {
 	DNS     []string          `json:"dns,omitempty"`
 	Known   string            `json:"known,omitempty"`
 	Ref     string            `json:"ref,omitempty"`
+	Name    string            `json:"name,omitempty"`
+	Mime    string            `json:"mime,omitempty"`
+	Data    string            `json:"data,omitempty"`
 }
 
 type helper struct {
@@ -206,6 +216,8 @@ func (h *helper) handle(req request) {
 	switch req.Cmd {
 	case "send":
 		h.send(req)
+	case "sendMedia":
+		h.sendMedia(req)
 	case "markRead":
 		h.markRead(req)
 	case "logout":
@@ -693,6 +705,174 @@ func sendError(err error) string {
 	default:
 		return "SEND_FAILED"
 	}
+}
+
+// sendMedia sends one photo (JPEG, PNG, WebP) or file (anything else, films included: a film as a film needs a
+// thumbnail made with ffmpeg, which the helper does not carry). Secure chats get it end-to-end encrypted as WhatsApp
+// media; plain chats upload it to Messenger first and send its id.
+func (h *helper) sendMedia(req request) {
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(req.Data)
+	name := strings.TrimSpace(req.Name)
+	if err != nil || len(data) == 0 || len(data) > maxMedia || name == "" || len(name) > 255 ||
+		strings.ContainsAny(name, "/\\\x00") || !validMime(req.Mime) {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	mime := req.Mime
+	photo := mime == "image/jpeg" || mime == "image/png" || mime == "image/webp"
+	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Minute)
+	defer cancel()
+	otid := methods.GenerateEpochID()
+
+	if tt.IsWhatsApp() {
+		cli := h.secureClient()
+		if cli == nil {
+			h.fail(req.ID, "SECURE_NOT_READY")
+			return
+		}
+		kind := whatsmeow.MediaDocument
+		if photo {
+			kind = whatsmeow.MediaImage
+		}
+		up, err := cli.Upload(ctx, data, kind)
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		width, height := 0, 0
+		if photo {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+				width, height = cfg.Width, cfg.Height
+			}
+		}
+		thumbW, thumbH := fitIn(width, height, 400)
+		transport := &waMediaTransport.WAMediaTransport{
+			Integral: &waMediaTransport.WAMediaTransport_Integral{
+				FileSHA256:        up.FileSHA256,
+				MediaKey:          up.MediaKey,
+				FileEncSHA256:     up.FileEncSHA256,
+				DirectPath:        &up.DirectPath,
+				MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+			},
+			Ancillary: &waMediaTransport.WAMediaTransport_Ancillary{
+				FileLength: proto.Uint64(uint64(len(data))),
+				Mimetype:   &mime,
+				// Messenger's own apps do not show media without this (and iOS not without a size).
+				Thumbnail: &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail{
+					ThumbnailWidth:  proto.Uint32(uint32(thumbW)),
+					ThumbnailHeight: proto.Uint32(uint32(thumbH)),
+				},
+				ObjectID: &up.ObjectID,
+			},
+		}
+		content := &waConsumerApplication.ConsumerApplication_Content{}
+		if photo {
+			msg := &waConsumerApplication.ConsumerApplication_ImageMessage{}
+			err = msg.Set(&waMediaTransport.ImageTransport{
+				Integral:  &waMediaTransport.ImageTransport_Integral{Transport: transport},
+				Ancillary: &waMediaTransport.ImageTransport_Ancillary{Width: proto.Uint32(uint32(width)), Height: proto.Uint32(uint32(height))},
+			})
+			content.Content = &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: msg}
+		} else {
+			msg := &waConsumerApplication.ConsumerApplication_DocumentMessage{FileName: &name}
+			err = msg.Set(&waMediaTransport.DocumentTransport{
+				Integral:  &waMediaTransport.DocumentTransport_Integral{Transport: transport},
+				Ancillary: &waMediaTransport.DocumentTransport_Ancillary{},
+			})
+			content.Content = &waConsumerApplication.ConsumerApplication_Content_DocumentMessage{DocumentMessage: msg}
+		}
+		if err != nil {
+			h.fail(req.ID, "SEND_FAILED")
+			return
+		}
+		app := &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{Content: content},
+			},
+		}
+		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), app, &waMsgApplication.MessageApplication_Metadata{},
+			whatsmeow.SendRequestExtra{ID: strconv.FormatInt(otid, 10)})
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		h.reply(req.ID, map[string]any{"messageId": resp.ID, "time": resp.Timestamp.UnixMilli()})
+		return
+	}
+
+	uploaded, err := h.client.GetHTTP().SendMercuryUploadRequest(ctx, key, &httpclient.MercuryUploadMedia{
+		Filename:  name,
+		MimeType:  mime,
+		MediaData: data,
+	})
+	if err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	fbid := uploaded.Payload.RealMetadata.GetFbId()
+	if fbid == 0 {
+		h.fail(req.ID, "SEND_FAILED")
+		return
+	}
+	resp, err := h.client.ExecuteTasks(ctx, &socket.SendMessageTask{
+		ThreadId:         key,
+		Otid:             otid,
+		Source:           table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX,
+		SendType:         table.MEDIA,
+		SyncGroup:        1,
+		AttachmentFBIds:  []int64{fbid},
+	})
+	if err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	messageID := ""
+	otidText := strconv.FormatInt(otid, 10)
+	if resp != nil {
+		for _, r := range resp.LSReplaceOptimsiticMessage {
+			if r.OfflineThreadingId == otidText {
+				messageID = r.MessageId
+				break
+			}
+		}
+	}
+	if messageID == "" {
+		h.fail(req.ID, "SEND_FAILED")
+		return
+	}
+	h.reply(req.ID, map[string]any{"messageId": messageID, "time": time.Now().UnixMilli()})
+}
+
+// fitIn: a picture's size made to fit a square of the given side, keeping its shape; a square when unknown.
+func fitIn(width, height, side int) (int, int) {
+	if width <= 0 || height <= 0 {
+		return side, side
+	}
+	if width <= side && height <= side {
+		return width, height
+	}
+	if width >= height {
+		return side, max(1, height*side/width)
+	}
+	return max(1, width*side/height), side
+}
+
+// validMime: a plain type/subtype as AstraChat names it, nothing that could carry more.
+func validMime(mime string) bool {
+	if len(mime) < 3 || len(mime) > 100 || strings.Count(mime, "/") != 1 {
+		return false
+	}
+	for _, c := range mime {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '+') {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *helper) markRead(req request) {
