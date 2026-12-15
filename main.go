@@ -20,6 +20,9 @@
 //	{"id":"7","cmd":"sendMedia","thread":"<thread key>","name":"kot.jpg","mime":"image/jpeg","data":"<base64>"}
 //	  -> {"messageId":"..."}  (one photo or file, no caption: a text goes before it with "send")
 //	{"id":"8","cmd":"historyStatus"} / {"id":"9","cmd":"historyUnlock","pin":"..."}   (older secure history, history.go)
+//	"send" and "sendMedia" may carry "replyTo":"<message id>","fromMe":<the quoted message is the owner's>: Messenger
+//	  shows the message as an answer to it.
+//	{"id":"10","cmd":"react","thread":"<thread key>","message":"<message id>","fromMe":false,"emoji":"👍"}   ("" takes it away)
 //
 // A message with a photo, film, voice message or file carries "media":{"name":"...","mime":"...","size":<bytes>,"ref":"..."};
 // the ref (base64url) is given back to "download" when the owner opens it.
@@ -31,6 +34,8 @@
 //	{"event":"chat","thread":"...","name":"...","messages":[...],...}   (a conversation, messages newest first)
 //	{"event":"message","thread":"...","messageId":"...","fromMe":false,"text":"...","kind":"text",...}   (arrives now)
 //	{"event":"read","thread":"...","time":<ms>}           (the owner read the conversation on another device)
+//	{"event":"reaction","thread":"...","messageId":"...","actor":"...","fromMe":false,"emoji":"👍"}   ("" taken away)
+//	A message answering another carries "replyTo":"<its message id>".
 //
 // Closing stdin disconnects and ends the helper.
 package main
@@ -66,6 +71,7 @@ import (
 	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/variationselector"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
@@ -109,6 +115,10 @@ type request struct {
 	Mime    string            `json:"mime,omitempty"`
 	Data    string            `json:"data,omitempty"`
 	PIN     string            `json:"pin,omitempty"` // the backup's PIN, used once and never kept
+	ReplyTo string            `json:"replyTo,omitempty"`
+	Message string            `json:"message,omitempty"`
+	Emoji   *string           `json:"emoji,omitempty"`
+	FromMe  bool              `json:"fromMe,omitempty"`
 }
 
 type helper struct {
@@ -133,6 +143,8 @@ type helper struct {
 	// Facebook moved to encryption ("hybrid" threads); as the Meta bridge's MapWhatsAppThreadKey.
 	secureKeys  map[int64]int64
 	threadTimes map[int64]int64 // thread key -> last activity, to fetch the history of the newest first
+	// secure message id -> its sender's address, for quoting and reacting in secure groups (this run only)
+	senders     map[string]string
 	lastCookies string
 
 	// The older history of secure chats, from Messenger's backup (see history.go).
@@ -161,6 +173,7 @@ func main() {
 		threadPictures: map[int64]string{},
 		secureKeys:     map[int64]int64{},
 		threadTimes:    map[int64]int64{},
+		senders:        map[string]string{},
 		histSeen:       map[int64]bool{},
 	}
 	h.out.SetEscapeHTML(false)
@@ -249,6 +262,8 @@ func (h *helper) handle(req request) {
 		h.sendMedia(req)
 	case "markRead":
 		h.markRead(req)
+	case "react":
+		h.react(req)
 	case "logout":
 		h.logout(req)
 	case "avatar":
@@ -540,6 +555,22 @@ func (h *helper) onE2EEEvent(evt any) {
 }
 
 func (h *helper) emitSecureMessage(e *events.FBMessage) {
+	if consumer, ok := e.Message.(*waConsumerApplication.ConsumerApplication); ok {
+		if r := consumer.GetPayload().GetContent().GetReactionMessage(); r != nil {
+			if target := r.GetKey().GetID(); target != "" && len(target) <= 128 {
+				h.event("reaction", map[string]any{
+					"thread":    e.Info.Chat.User,
+					"isGroup":   e.Info.Chat.Server == waTypes.GroupServer,
+					"messageId": target,
+					"actor":     e.Info.Sender.ToNonAD().String(),
+					"fromMe":    e.Info.IsFromMe,
+					"emoji":     variationselector.FullyQualify(r.GetText()),
+				})
+			}
+			return
+		}
+	}
+	h.rememberSender(e.Info.ID, e.Info.Sender)
 	fields := h.secureFields(e)
 	if fields == nil {
 		return
@@ -595,6 +626,9 @@ func (h *helper) secureFields(e *events.FBMessage) map[string]any {
 	}
 	if media := secureMedia(consumer.GetPayload().GetContent()); media != nil {
 		fields["media"] = media
+	}
+	if quoted := e.FBApplication.GetMetadata().GetQuotedMessage().GetStanzaID(); quoted != "" && len(quoted) <= 128 {
+		fields["replyTo"] = quoted
 	}
 	return fields
 }
@@ -810,7 +844,7 @@ func (h *helper) send(req request) {
 				},
 			},
 		}
-		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), msg, &waMsgApplication.MessageApplication_Metadata{},
+		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), msg, h.secureMeta(req, key, tt),
 			whatsmeow.SendRequestExtra{ID: strconv.FormatInt(otid, 10)})
 		if err != nil {
 			h.fail(req.ID, sendError(err))
@@ -828,6 +862,7 @@ func (h *helper) send(req request) {
 		SendType:         table.TEXT,
 		SyncGroup:        1,
 		Text:             req.Text,
+		ReplyMetaData:    plainReply(req),
 	})
 	if err != nil {
 		h.fail(req.ID, sendError(err))
@@ -848,6 +883,156 @@ func (h *helper) send(req request) {
 		return
 	}
 	h.reply(req.ID, map[string]any{"messageId": messageID, "time": time.Now().UnixMilli()})
+}
+
+// plainMessage: an id of an ordinary (not end-to-end encrypted) chat. A chat Facebook moved to encryption keeps its
+// older messages under such ids; they are answered and reacted to the ordinary way.
+func plainMessage(id string) bool { return strings.HasPrefix(id, "mid.") }
+
+// plainReply makes an ordinary chat's message an answer to req.ReplyTo; nil when it answers nothing (or a secure one).
+func plainReply(req request) *socket.ReplyMetaData {
+	if !plainMessage(req.ReplyTo) {
+		return nil
+	}
+	return &socket.ReplyMetaData{ReplyMessageId: req.ReplyTo, ReplySourceType: 1, ReplyType: 0}
+}
+
+// secureMeta makes a secure chat's message an answer to req.ReplyTo, as the Meta bridge does. Without the quoted
+// message's sender (a group's message from before this run) it goes as a plain message.
+func (h *helper) secureMeta(req request, key int64, tt table.ThreadType) *waMsgApplication.MessageApplication_Metadata {
+	meta := &waMsgApplication.MessageApplication_Metadata{}
+	if req.ReplyTo == "" || plainMessage(req.ReplyTo) || len(req.ReplyTo) > 128 {
+		return meta
+	}
+	if sender := h.secureSender(req.ReplyTo, key, tt, req.FromMe); !sender.IsEmpty() {
+		meta.QuotedMessage = &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
+			StanzaID:    proto.String(req.ReplyTo),
+			Participant: proto.String(sender.String()),
+		}
+	}
+	return meta
+}
+
+// rememberSender keeps who wrote a secure message, for answering and reacting to it later in this run.
+func (h *helper) rememberSender(id string, sender waTypes.JID) {
+	h.stateLock.Lock()
+	defer h.stateLock.Unlock()
+	if len(h.senders) >= 20000 {
+		clear(h.senders)
+	}
+	h.senders[id] = sender.ToNonAD().String()
+}
+
+// secureSender: who wrote a secure message. Known from this run, else the owner (fromMe) or, in a one-to-one chat, the
+// other person; empty in a group for a message not seen in this run.
+func (h *helper) secureSender(id string, key int64, tt table.ThreadType, fromMe bool) waTypes.JID {
+	h.stateLock.Lock()
+	known := h.senders[id]
+	h.stateLock.Unlock()
+	if known != "" {
+		if jid, err := waTypes.ParseJID(known); err == nil {
+			return jid
+		}
+	}
+	if fromMe {
+		if cli := h.secureClient(); cli != nil && cli.Store.ID != nil {
+			return cli.Store.ID.ToNonAD()
+		}
+		return waTypes.JID{User: strconv.FormatInt(h.self, 10), Server: waTypes.MessengerServer}
+	}
+	if tt != table.ENCRYPTED_OVER_WA_GROUP {
+		return waTypes.JID{User: strconv.FormatInt(key, 10), Server: waTypes.MessengerServer}
+	}
+	return waTypes.JID{}
+}
+
+// plainThread: the ordinary thread key a conversation had before Facebook moved it to encryption (its older
+// messages live there); the key itself when it was never moved.
+func (h *helper) plainThread(key int64) int64 {
+	h.stateLock.Lock()
+	defer h.stateLock.Unlock()
+	for plain, secure := range h.secureKeys {
+		if secure == key {
+			return plain
+		}
+	}
+	return key
+}
+
+// react gives the owner's reaction to a message, or takes it away (emoji "").
+func (h *helper) react(req request) {
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	if req.Emoji == nil || len(*req.Emoji) > 64 || req.Message == "" || len(req.Message) > 128 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	emoji := variationselector.Remove(*req.Emoji) // as Messenger's apps send them (the Meta bridge does the same)
+	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+	defer cancel()
+
+	if plainMessage(req.Message) {
+		_, err := h.client.ExecuteTasks(ctx, &socket.SendReactionTask{
+			ThreadKey:       h.plainThread(key),
+			TimestampMs:     time.Now().UnixMilli(),
+			MessageID:       req.Message,
+			ActorID:         h.self,
+			Reaction:        emoji,
+			SyncGroup:       1,
+			SendAttribution: table.MESSENGER_INBOX_IN_THREAD,
+		})
+		if err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		h.reply(req.ID, nil)
+		return
+	}
+
+	cli := h.secureClient()
+	if cli == nil {
+		h.fail(req.ID, "SECURE_NOT_READY")
+		return
+	}
+	chat := secureJID(key, tt)
+	if tt == 0 || !tt.IsWhatsApp() {
+		chat = secureJID(key, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
+	}
+	msgKey := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), ID: proto.String(req.Message)}
+	if req.FromMe {
+		msgKey.FromMe = proto.Bool(true)
+	}
+	if tt == table.ENCRYPTED_OVER_WA_GROUP {
+		sender := h.secureSender(req.Message, key, tt, req.FromMe)
+		if sender.IsEmpty() {
+			h.fail(req.ID, "UNKNOWN_SENDER")
+			return
+		}
+		msgKey.Participant = proto.String(sender.String())
+	}
+	msg := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_ReactionMessage{
+						ReactionMessage: &waConsumerApplication.ConsumerApplication_ReactionMessage{
+							Key:               msgKey,
+							Text:              proto.String(emoji),
+							SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := cli.SendFBMessage(ctx, chat, msg, nil,
+		whatsmeow.SendRequestExtra{ID: strconv.FormatInt(methods.GenerateEpochID(), 10)}); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
 }
 
 func sendError(err error) string {
@@ -949,7 +1134,7 @@ func (h *helper) sendMedia(req request) {
 				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{Content: content},
 			},
 		}
-		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), app, &waMsgApplication.MessageApplication_Metadata{},
+		resp, err := cli.SendFBMessage(ctx, secureJID(key, tt), app, h.secureMeta(req, key, tt),
 			whatsmeow.SendRequestExtra{ID: strconv.FormatInt(otid, 10)})
 		if err != nil {
 			h.fail(req.ID, sendError(err))
@@ -981,6 +1166,7 @@ func (h *helper) sendMedia(req request) {
 		SendType:         table.MEDIA,
 		SyncGroup:        1,
 		AttachmentFBIds:  []int64{fbid},
+		ReplyMetaData:    plainReply(req),
 	})
 	if err != nil {
 		h.fail(req.ID, sendError(err))
@@ -1237,6 +1423,33 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 		}
 	}
 
+	// Reactions of ordinary chats (also of the older messages of a chat moved to encryption: under its secure key).
+	plainReaction := func(thread int64, message string, actor int64, emoji string) {
+		if thread == 0 || message == "" || len(message) > 128 || actor == 0 {
+			return
+		}
+		h.stateLock.Lock()
+		if secure, ok := h.secureKeys[thread]; ok {
+			thread = secure
+		}
+		tt := h.threadTypes[thread]
+		h.stateLock.Unlock()
+		h.event("reaction", map[string]any{
+			"thread":    strconv.FormatInt(thread, 10),
+			"isGroup":   tt != 0 && !tt.IsOneToOne(),
+			"messageId": message,
+			"actor":     strconv.FormatInt(actor, 10),
+			"fromMe":    actor == h.self,
+			"emoji":     variationselector.FullyQualify(emoji),
+		})
+	}
+	for _, r := range tbl.LSUpsertReaction {
+		plainReaction(r.ThreadKey, r.MessageId, r.ActorId, r.Reaction)
+	}
+	for _, r := range tbl.LSDeleteReaction {
+		plainReaction(r.ThreadKey, r.MessageId, r.ActorId, "")
+	}
+
 	for _, r := range tbl.LSUpdateReadReceipt {
 		if r.ContactId == h.self && r.ThreadKey != 0 {
 			key := r.ThreadKey
@@ -1374,6 +1587,9 @@ func (h *helper) messageFields(m *table.WrappedMessage) map[string]any {
 		if kind == "file" && text == media["name"] {
 			fields["text"] = "" // the name is the attachment's
 		}
+	}
+	if m.ReplySourceId != "" && len(m.ReplySourceId) <= 128 {
+		fields["replyTo"] = m.ReplySourceId
 	}
 	return fields
 }
