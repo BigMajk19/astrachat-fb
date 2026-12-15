@@ -1265,13 +1265,24 @@ func (h *helper) markRead(req request) {
 	defer cancel()
 
 	if tt.IsWhatsApp() {
+		if len(req.IDs) > 500 {
+			h.fail(req.ID, "BAD_REQUEST")
+			return
+		}
+		// Facebook keeps a secure chat's unread mark on the plain thread it grew out of (or on the same key, for a
+		// one-to-one chat moved over): that thread is marked read too, else the chat comes back unread at every start.
+		plainDone := h.markPlainRead(ctx, key, at)
+		if len(req.IDs) == 0 {
+			if plainDone {
+				h.reply(req.ID, nil)
+			} else {
+				h.fail(req.ID, "SEND_FAILED")
+			}
+			return
+		}
 		cli := h.secureClient()
 		if cli == nil {
 			h.fail(req.ID, "SECURE_NOT_READY")
-			return
-		}
-		if len(req.IDs) == 0 || len(req.IDs) > 500 {
-			h.fail(req.ID, "BAD_REQUEST")
 			return
 		}
 		sender := waTypes.EmptyJID
@@ -1298,6 +1309,27 @@ func (h *helper) markRead(req request) {
 		return
 	}
 	h.reply(req.ID, nil)
+}
+
+// markPlainRead marks read, up to at, the plain threads behind a secure chat: those linked to it and its own key.
+// It tells whether Facebook took at least one of them.
+func (h *helper) markPlainRead(ctx context.Context, key, at int64) bool {
+	h.stateLock.Lock()
+	keys := []int64{key}
+	for open, secure := range h.secureKeys {
+		if secure == key && open != key {
+			keys = append(keys, open)
+		}
+	}
+	h.stateLock.Unlock()
+
+	done := false
+	for _, k := range keys {
+		if _, err := h.client.ExecuteTasks(ctx, &socket.ThreadMarkReadTask{ThreadId: k, LastReadWatermarkTs: at, SyncGroup: 1}); err == nil {
+			done = true
+		}
+	}
+	return done
 }
 
 // ---- What Messenger sends ----
