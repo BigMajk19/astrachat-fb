@@ -1510,7 +1510,12 @@ func defaultName(kind, mime string) string {
 	if base == "" {
 		base = "plik"
 	}
-	return base + extFor(mime)
+	ext := extFor(mime)
+	if ext == "" {
+		// No type given: the usual one of the kind, so AstraChat offers a player (it reads the content itself).
+		ext = map[string]string{"audio": ".m4a", "video": ".mp4"}[kind]
+	}
+	return base + ext
 }
 
 func extFor(mime string) string {
@@ -1527,10 +1532,16 @@ func extFor(mime string) string {
 		return ".mp4"
 	case "audio/mpeg":
 		return ".mp3"
-	case "audio/mp4", "audio/aac":
+	case "audio/mp4", "audio/aac", "audio/x-m4a":
 		return ".m4a"
-	case "audio/ogg":
+	case "audio/ogg", "audio/opus":
 		return ".ogg"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "video/quicktime":
+		return ".mov"
+	case "video/webm", "audio/webm":
+		return ".webm"
 	case "application/pdf":
 		return ".pdf"
 	default:
