@@ -266,6 +266,8 @@ func (h *helper) handle(req request) {
 		h.markRead(req)
 	case "react":
 		h.react(req)
+	case "unsend":
+		h.unsend(req)
 	case "logout":
 		h.logout(req)
 	case "avatar":
@@ -1058,6 +1060,65 @@ func (h *helper) react(req request) {
 							Text:              proto.String(emoji),
 							SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := cli.SendFBMessage(ctx, chat, msg, nil,
+		whatsmeow.SendRequestExtra{ID: strconv.FormatInt(methods.GenerateEpochID(), 10)}); err != nil {
+		h.fail(req.ID, sendError(err))
+		return
+	}
+	h.reply(req.ID, nil)
+}
+
+// unsend deletes one of the owner's messages for everyone in the thread.
+func (h *helper) unsend(req request) {
+	key, tt, ok := h.threadKey(req.ID, req.Thread)
+	if !ok {
+		return
+	}
+	if req.Message == "" || len(req.Message) > 128 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+	defer cancel()
+
+	if plainMessage(req.Message) {
+		if _, err := h.client.ExecuteTasks(ctx, &socket.DeleteMessageTask{MessageId: req.Message}); err != nil {
+			h.fail(req.ID, sendError(err))
+			return
+		}
+		h.reply(req.ID, nil)
+		return
+	}
+
+	cli := h.secureClient()
+	if cli == nil {
+		h.fail(req.ID, "SECURE_NOT_READY")
+		return
+	}
+	chat := secureJID(key, tt)
+	if tt == 0 || !tt.IsWhatsApp() {
+		chat = secureJID(key, table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
+	}
+	msgKey := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), ID: proto.String(req.Message), FromMe: proto.Bool(true)}
+	if tt == table.ENCRYPTED_OVER_WA_GROUP {
+		sender := h.secureSender(req.Message, key, tt, true)
+		if sender.IsEmpty() {
+			h.fail(req.ID, "UNKNOWN_SENDER")
+			return
+		}
+		msgKey.Participant = proto.String(sender.String())
+	}
+	msg := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_ApplicationData{
+				ApplicationData: &waConsumerApplication.ConsumerApplication_ApplicationData{
+					ApplicationContent: &waConsumerApplication.ConsumerApplication_ApplicationData_Revoke{
+						Revoke: &waConsumerApplication.ConsumerApplication_RevokeMessage{Key: msgKey},
 					},
 				},
 			},
