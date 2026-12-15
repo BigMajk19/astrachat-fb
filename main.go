@@ -137,6 +137,8 @@ type helper struct {
 
 	// The older history of secure chats, from Messenger's backup (see history.go).
 	dsn         string
+	dataDir     string
+	diagLock    sync.Mutex
 	histLock    sync.Mutex
 	histDB      *sql.DB
 	histDevice  *securehistory.Device
@@ -304,6 +306,7 @@ func (h *helper) start(req request) {
 	}
 	h.container = container
 	h.dsn = dsn
+	h.dataDir = req.DataDir
 
 	client := messagix.NewClient(jar, zerolog.Nop(), &messagix.Config{ClientSettings: exhttp.SensibleClientSettings})
 	client.SetEventHandler(h.onMetaEvent)
@@ -322,7 +325,9 @@ func (h *helper) start(req request) {
 	// The first page already lists the newest conversations; send them before the live connection starts.
 	h.onTable(initial, true)
 
+	h.diag("start: page loaded")
 	if err := client.Connect(h.ctx); err != nil {
+		h.diag("start: socket connect failed: " + err.Error())
 		h.reply(req.ID, map[string]any{"userId": strconv.FormatInt(h.self, 10), "name": user.GetName(), "connected": false})
 		return
 	}
@@ -453,8 +458,10 @@ func (h *helper) connectE2EE() {
 	defer cancel()
 
 	var device *store.Device
+	h.diag("e2ee: connecting")
 	devices, err := h.container.GetAllDevices(ctx)
 	if err != nil {
+		h.diag("e2ee: devices: " + err.Error())
 		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 		return
 	}
@@ -472,16 +479,19 @@ func (h *helper) connectE2EE() {
 	h.client.SetDevice(device)
 	if isNew {
 		if err := h.client.RegisterE2EE(ctx, h.self); err != nil {
+			h.diag("e2ee: register: " + err.Error())
 			h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 			return
 		}
 		if err := device.Save(ctx); err != nil {
+			h.diag("e2ee: save: " + err.Error())
 			h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 			return
 		}
 	}
 	cli, err := h.client.PrepareE2EEClient()
 	if err != nil {
+		h.diag("e2ee: prepare: " + err.Error())
 		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 		return
 	}
@@ -489,10 +499,12 @@ func (h *helper) connectE2EE() {
 	cli.EnableDecryptedEventBuffer = true
 	cli.AddEventHandler(h.onE2EEEvent)
 	if err := cli.Connect(); err != nil {
+		h.diag("e2ee: connect: " + err.Error())
 		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 		return
 	}
 	h.e2ee = cli
+	h.diag("e2ee: connected (new device: " + strconv.FormatBool(isNew) + ")")
 	go h.historyCheck()
 }
 
@@ -1074,6 +1086,7 @@ func (h *helper) onMetaEvent(_ context.Context, evt any) {
 		h.onTable(e, false)
 		h.rememberCookies(true)
 	case *messagix.ConnectedEvent:
+		h.diag("socket: connected")
 		h.event("connected", nil)
 		h.rememberCookies(true)
 		go h.connectE2EE()
@@ -1083,6 +1096,7 @@ func (h *helper) onMetaEvent(_ context.Context, evt any) {
 	case *messagix.TransientDisconnectEvent:
 		h.event("disconnected", nil)
 	case *messagix.PermanentErrorEvent:
+		h.diag("socket: permanent error: " + e.Err.Error())
 		h.event("problem", map[string]any{"reason": "SESSION_ENDED"})
 	}
 }

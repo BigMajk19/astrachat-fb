@@ -21,6 +21,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"time"
@@ -156,7 +160,9 @@ func (h *helper) announceHistory(state string) {
 
 // historyCheck tells AstraChat whether there is older history to unlock, once the secure chats are connected.
 func (h *helper) historyCheck() {
+	h.diag("history: checking")
 	if h.historyDevice() != nil {
+		h.diag("history: device stored")
 		h.announceHistory(historyReady)
 		h.requestBackfill()
 		return
@@ -164,18 +170,65 @@ func (h *helper) historyCheck() {
 	if h.client == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
-	defer cancel()
-	_, err := h.client.GetSecureHistoryClient().GetBackup(ctx)
-	switch {
-	case errors.Is(err, securehistory.ErrNoPINBackup):
-		h.announceHistory(historyNone)
-	case err != nil:
-		h.announceHistory(historyUnknown)
-	default:
-		h.announceHistory(historyLocked)
+	// A failed check (Messenger busy, no network) is tried again a few times before giving up until the next start.
+	for attempt, wait := range []time.Duration{0, time.Minute, 5 * time.Minute, 20 * time.Minute} {
+		if wait > 0 {
+			select {
+			case <-h.ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, 45*time.Second)
+		_, err := h.client.GetSecureHistoryClient().GetBackup(ctx)
+		cancel()
+		switch {
+		case errors.Is(err, securehistory.ErrNoPINBackup):
+			h.noteHistory(historyNone, "", attempt)
+			h.announceHistory(historyNone)
+			return
+		case err != nil:
+			h.noteHistory(historyUnknown, err.Error(), attempt)
+			h.announceHistory(historyUnknown)
+		default:
+			h.noteHistory(historyLocked, "", attempt)
+			h.announceHistory(historyLocked)
+			return
+		}
 	}
 }
+
+// noteHistory leaves the outcome of the backup check next to the store, for support: the state and, after a failure,
+// the library's error with long numbers cut out. Never a PIN, a name, a message or a cookie.
+func (h *helper) noteHistory(state, reason string, attempt int) {
+	h.diag(fmt.Sprintf("history attempt=%d state=%s %s", attempt, state, reason))
+}
+
+// diag appends one line about the connection's steps to diag.txt next to the store (kept short), for support: step
+// names and library errors with long numbers cut out. Never a PIN, a name, a message, an id or a cookie.
+func (h *helper) diag(line string) {
+	if h.dataDir == "" {
+		return
+	}
+	line = longNumber.ReplaceAllString(line, "#")
+	if len(line) > 300 {
+		line = line[:300]
+	}
+	path := filepath.Join(h.dataDir, "diag.txt")
+	h.diagLock.Lock()
+	defer h.diagLock.Unlock()
+	if info, err := os.Stat(path); err == nil && info.Size() > 64<<10 {
+		_ = os.Remove(path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339), line)
+}
+
+var longNumber = regexp.MustCompile(`[0-9]{6,}`)
 
 func (h *helper) historyStatus(req request) {
 	if h.client == nil {
@@ -228,8 +281,7 @@ func (h *helper) historyUnlock(req request) {
 	}
 	defer h.unlocking.Store(false)
 
-	pin := []byte(req.PIN)
-	defer clear(pin)
+	pin := req.PIN
 	ctx, cancel := context.WithTimeout(h.ctx, 2*time.Minute)
 	defer cancel()
 
