@@ -308,16 +308,21 @@ const threadPages = 30
 // fetchOlderThreads brings the conversations beyond the first page, as the Meta bridge does: ordinary chats (sync
 // group 1) and end-to-end encrypted ones (sync group 95). Messenger lists only the newest ones at first.
 func (h *helper) fetchOlderThreads(client *messagix.Client) {
+	// Connect only starts the socket; a page asked for before it is open fails ("socket is not open") and the list
+	// stayed at the first page.
+	if err := client.WaitUntilCanSendMessages(h.ctx, 2*time.Minute); err != nil {
+		return
+	}
 	for _, group := range []int64{1, 95} {
-		wait, cancel := context.WithTimeout(h.ctx, 60*time.Second)
+		wait, cancel := context.WithTimeout(h.ctx, 30*time.Second)
 		err := client.WaitForInitialThreadRange(wait, group)
 		cancel()
-		if err != nil {
-			if h.ctx.Err() != nil {
-				return
-			}
-			continue
+		if h.ctx.Err() != nil {
+			return
 		}
+		// The range may have come with the first page already; then the wait ends without news and the key store
+		// says whether there is more.
+		_ = err
 		var lastKey int64
 		for page := 0; page < threadPages; page++ {
 			store := client.GetSyncGroupKeyStore(group)
@@ -1079,7 +1084,8 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 			h.secureKeys[c.OpenThreadID] = c.ArmadilloThreadID // the old chat goes on, encrypted, under this key
 		}
 	}
-	for _, t := range tbl.LSDeleteThenInsertThread {
+	threads := listedThreads(tbl)
+	for _, t := range threads {
 		key, tt := h.effectiveThread(t)
 		h.threadTypes[key] = tt
 		if t.ThreadPictureUrl != "" {
@@ -1105,7 +1111,7 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 		}
 	}
 
-	for _, t := range tbl.LSDeleteThenInsertThread {
+	for _, t := range threads {
 		if !inboxThread(t) {
 			continue
 		}
@@ -1183,6 +1189,36 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 			h.event("read", map[string]any{"thread": strconv.FormatInt(key, 10), "time": r.ReadWatermarkTimestampMs})
 		}
 	}
+}
+
+// listedThreads gives every conversation a page carries. Messenger sends the ordinary ones whole
+// (LSDeleteThenInsertThread) and the end-to-end encrypted ones - since 2024 all new private chats, so the newest of
+// the list - only as LSUpdateOrInsertThread; the Meta bridge reads both the same way. A thread in both is taken once.
+func listedThreads(tbl *table.LSTable) []*table.LSDeleteThenInsertThread {
+	threads := make([]*table.LSDeleteThenInsertThread, 0, len(tbl.LSDeleteThenInsertThread)+len(tbl.LSUpdateOrInsertThread))
+	seen := make(map[int64]bool, cap(threads))
+	for _, t := range tbl.LSDeleteThenInsertThread {
+		seen[t.ThreadKey] = true
+		threads = append(threads, t)
+	}
+	for _, u := range tbl.LSUpdateOrInsertThread {
+		if u == nil || seen[u.ThreadKey] {
+			continue
+		}
+		seen[u.ThreadKey] = true
+		threads = append(threads, &table.LSDeleteThenInsertThread{
+			LastActivityTimestampMs:      u.LastActivityTimestampMs,
+			LastReadWatermarkTimestampMs: u.LastReadWatermarkTimestampMs,
+			Snippet:                      u.Snippet,
+			ThreadName:                   u.ThreadName,
+			ThreadPictureUrl:             u.ThreadPictureUrl,
+			ThreadKey:                    u.ThreadKey,
+			ThreadType:                   u.ThreadType,
+			FolderName:                   u.FolderName,
+			ParentThreadKey:              u.ParentThreadKey,
+		})
+	}
+	return threads
 }
 
 // inboxThread keeps the conversations of the owner's inbox: not spam, not community sub-threads.
