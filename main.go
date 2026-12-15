@@ -19,6 +19,7 @@
 //	{"id":"6","cmd":"download","ref":"<media ref of a message>"}   -> {"data":"<base64 file>"}
 //	{"id":"7","cmd":"sendMedia","thread":"<thread key>","name":"kot.jpg","mime":"image/jpeg","data":"<base64>"}
 //	  -> {"messageId":"..."}  (one photo or file, no caption: a text goes before it with "send")
+//	{"id":"8","cmd":"historyStatus"} / {"id":"9","cmd":"historyUnlock","pin":"..."}   (older secure history, history.go)
 //
 // A message with a photo, film, voice message or file carries "media":{"name":"...","mime":"...","size":<bytes>,"ref":"..."};
 // the ref (base64url) is given back to "download" when the owner opens it.
@@ -39,6 +40,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -79,6 +81,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
@@ -105,6 +108,7 @@ type request struct {
 	Name    string            `json:"name,omitempty"`
 	Mime    string            `json:"mime,omitempty"`
 	Data    string            `json:"data,omitempty"`
+	PIN     string            `json:"pin,omitempty"` // the backup's PIN, used once and never kept
 }
 
 type helper struct {
@@ -128,7 +132,19 @@ type helper struct {
 	// Facebook thread key -> the key of the same conversation in secure (end-to-end encrypted) Messenger, for chats
 	// Facebook moved to encryption ("hybrid" threads); as the Meta bridge's MapWhatsAppThreadKey.
 	secureKeys  map[int64]int64
+	threadTimes map[int64]int64 // thread key -> last activity, to fetch the history of the newest first
 	lastCookies string
+
+	// The older history of secure chats, from Messenger's backup (see history.go).
+	dsn         string
+	histLock    sync.Mutex
+	histDB      *sql.DB
+	histDevice  *securehistory.Device
+	histState   string
+	histSeen    map[int64]bool
+	histRunning atomic.Bool
+	histAgain   atomic.Bool
+	unlocking   atomic.Bool
 }
 
 func main() {
@@ -142,6 +158,8 @@ func main() {
 		pictures:       map[int64]string{},
 		threadPictures: map[int64]string{},
 		secureKeys:     map[int64]int64{},
+		threadTimes:    map[int64]int64{},
+		histSeen:       map[int64]bool{},
 	}
 	h.out.SetEscapeHTML(false)
 
@@ -187,6 +205,11 @@ func (h *helper) shutdown() {
 	if h.container != nil {
 		_ = h.container.Close()
 	}
+	h.histLock.Lock()
+	if h.histDB != nil {
+		_ = h.histDB.Close()
+	}
+	h.histLock.Unlock()
 }
 
 func (h *helper) write(v any) {
@@ -230,6 +253,10 @@ func (h *helper) handle(req request) {
 		h.avatar(req)
 	case "download":
 		h.download(req)
+	case "historyStatus":
+		h.historyStatus(req)
+	case "historyUnlock":
+		h.historyUnlock(req)
 	default:
 		h.fail(req.ID, "UNKNOWN_COMMAND")
 	}
@@ -276,6 +303,7 @@ func (h *helper) start(req request) {
 		return
 	}
 	h.container = container
+	h.dsn = dsn
 
 	client := messagix.NewClient(jar, zerolog.Nop(), &messagix.Config{ClientSettings: exhttp.SensibleClientSettings})
 	client.SetEventHandler(h.onMetaEvent)
@@ -350,6 +378,8 @@ func (h *helper) fetchOlderThreads(client *messagix.Client) {
 			}
 		}
 	}
+	// The whole list is in: the older history of the secure ones, when the backup is unlocked.
+	h.requestBackfill()
 }
 
 // loadError turns the reason a session could not be opened into a code AstraChat explains to the owner.
@@ -403,6 +433,7 @@ func (h *helper) logout(req request) {
 		h.e2ee = nil
 	}
 	h.e2eeLock.Unlock()
+	h.forgetHistory()
 	if h.client != nil {
 		h.client.Disconnect()
 	}
@@ -462,6 +493,7 @@ func (h *helper) connectE2EE() {
 		return
 	}
 	h.e2ee = cli
+	go h.historyCheck()
 }
 
 func (h *helper) secureClient() *whatsmeow.Client {
@@ -496,26 +528,36 @@ func (h *helper) onE2EEEvent(evt any) {
 }
 
 func (h *helper) emitSecureMessage(e *events.FBMessage) {
-	consumer, ok := e.Message.(*waConsumerApplication.ConsumerApplication)
-	if !ok {
-		return // receipts, metadata and other application messages are not shown
-	}
-	text, kind := secureContent(consumer.GetPayload().GetContent())
-	if kind == "" {
+	fields := h.secureFields(e)
+	if fields == nil {
 		return
 	}
-	chat := e.Info.Chat
-	thread, err := strconv.ParseInt(chat.User, 10, 64)
-	if err != nil {
-		return
-	}
+	thread, _ := strconv.ParseInt(e.Info.Chat.User, 10, 64)
 	threadType := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
-	if chat.Server == waTypes.GroupServer {
+	if e.Info.Chat.Server == waTypes.GroupServer {
 		threadType = table.ENCRYPTED_OVER_WA_GROUP
 	}
 	h.stateLock.Lock()
 	h.threadTypes[thread] = threadType
 	h.stateLock.Unlock()
+	h.event("message", fields)
+}
+
+// secureFields describes an encrypted message for AstraChat; nil for what is not shown (receipts, reactions, edits).
+func (h *helper) secureFields(e *events.FBMessage) map[string]any {
+	consumer, ok := e.Message.(*waConsumerApplication.ConsumerApplication)
+	if !ok {
+		return nil // receipts, metadata and other application messages are not shown
+	}
+	text, kind := secureContent(consumer.GetPayload().GetContent())
+	if kind == "" {
+		return nil
+	}
+	chat := e.Info.Chat
+	thread, err := strconv.ParseInt(chat.User, 10, 64)
+	if err != nil {
+		return nil
+	}
 
 	senderName := ""
 	if !e.Info.IsFromMe {
@@ -542,7 +584,7 @@ func (h *helper) emitSecureMessage(e *events.FBMessage) {
 	if media := secureMedia(consumer.GetPayload().GetContent()); media != nil {
 		fields["media"] = media
 	}
-	h.event("message", fields)
+	return fields
 }
 
 // secureContent gives the text and kind of an encrypted message; kind "" for what is not shown (reactions, edits).
@@ -1088,6 +1130,9 @@ func (h *helper) onTable(tbl *table.LSTable, initial bool) {
 	for _, t := range threads {
 		key, tt := h.effectiveThread(t)
 		h.threadTypes[key] = tt
+		if inboxThread(t) && t.LastActivityTimestampMs > h.threadTimes[key] {
+			h.threadTimes[key] = t.LastActivityTimestampMs
+		}
 		if t.ThreadPictureUrl != "" {
 			h.threadPictures[key] = t.ThreadPictureUrl
 		}
