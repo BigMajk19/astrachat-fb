@@ -36,6 +36,7 @@
 //	{"event":"read","thread":"...","time":<ms>}           (the owner read the conversation on another device)
 //	{"event":"reaction","thread":"...","messageId":"...","actor":"...","fromMe":false,"emoji":"👍"}   ("" taken away)
 //	A message answering another carries "replyTo":"<its message id>".
+//	{"event":"call","thread":"...","callId":"...","video":false,"state":"ringing"|"ended"|"missed"}   (secure 1:1 chats)
 //
 // Closing stdin disconnects and ends the helper.
 package main
@@ -43,6 +44,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -547,11 +549,45 @@ func (h *helper) onE2EEEvent(evt any) {
 			"text":      "",
 			"kind":      "undecryptable",
 		})
+	case *events.FBCallEvent:
+		h.emitSecureCall(e)
 	case *events.LoggedOut:
 		h.event("problem", map[string]any{"reason": "SECURE_LOGGED_OUT"})
 	case *events.CATRefreshError:
 		h.event("problem", map[string]any{"reason": "SECURE_FAILED"})
 	}
+}
+
+// emitSecureCall: a call in a secure one-to-one chat started, ended or was missed. Messenger tells only that much
+// to a linked device (no sound), and only in secure chats. The owner's own calls are not shown.
+func (h *helper) emitSecureCall(e *events.FBCallEvent) {
+	if e.Chat.Server != waTypes.MessengerServer || e.Chat.User == "" || len(e.Chat.User) > 20 {
+		return
+	}
+	if _, err := strconv.ParseInt(e.Chat.User, 10, 64); err != nil {
+		return
+	}
+	id := cmp.Or(e.ParentID, e.ID)
+	if id == "" || len(id) > 128 {
+		return
+	}
+	state := "ringing"
+	switch e.EventType {
+	case "missed":
+		state = "missed"
+	case "ended":
+		state = "ended"
+	default:
+		if e.Actor.User == strconv.FormatInt(h.self, 10) {
+			return // the owner calls someone
+		}
+	}
+	h.event("call", map[string]any{
+		"thread": e.Chat.User,
+		"callId": id,
+		"video":  e.CallType == "video",
+		"state":  state,
+	})
 }
 
 func (h *helper) emitSecureMessage(e *events.FBMessage) {
